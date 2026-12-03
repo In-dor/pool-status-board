@@ -102,7 +102,7 @@
       "tiers": {
         "Free":  { "requests": 0,   "tokens": 0 },
         "Pro":   { "requests": 50,  "tokens": 0 },
-        "Ultra": { "requests": 150, "tokens": 0 }
+        "Ultra": { "requests": 100, "tokens": 0 }
       }
     },
     {
@@ -123,8 +123,8 @@
       "aliases": ["gemini-3.1-flash-image-preview", "nano-banana-2"],
       "tiers": {
         "Free":  { "requests": 0,   "tokens": 0 },
-        "Pro":   { "requests": 100, "tokens": 0 },
-        "Ultra": { "requests": 150, "tokens": 0 }
+        "Pro":   { "requests": 50, "tokens": 0 },
+        "Ultra": { "requests": 100, "tokens": 0 }
       }
     },
     {

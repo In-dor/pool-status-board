@@ -1396,5 +1396,309 @@ func TestMultiAccountWeightedCacheSummaryAndSourceFallback(t *testing.T) {
 	}
 }
 
+func TestSanitizeHistoryPointsAndTransientResetGlitches(t *testing.T) {
+	const (
+		dur7d int64 = 7 * 86400
+		dur5h int64 = 5 * 3600
+	)
+	base := int64(1796000000)
+
+	t.Run("mid-cycle 100% glitch with shifted non-full reset_at is purified after recovery", func(t *testing.T) {
+		oldReset := base + 2*86400
+		realCycleStart := base + 6*3600
+		realReset := realCycleStart + dur7d
+		glitchT := realCycleStart + 38*3600 + 45*60
+		glitchReset := realReset + 5*3600 + 18*60 // shifted +5h18m, leaving ~5.61d (< 7d)
+
+		pts := []lampHistoryPoint{
+			{T: realCycleStart - 900, R: 7.411, X: oldReset},
+			{T: realCycleStart + 600, R: 98.940, X: realReset}, // real early reset
+			{T: glitchT - 1800, R: 66.792, X: realReset},
+			{T: glitchT - 900, R: 66.304, X: realReset},
+			{T: glitchT, R: 100.000, X: glitchReset}, // transient midnight glitch!
+			{T: glitchT + 210, R: 65.993, X: realReset},
+			{T: glitchT + 900, R: 65.861, X: realReset},
+			{T: glitchT + 4*3600, R: 64.922, X: realReset},
+		}
+
+		nowSec := glitchT + 4*3600 + 60
+		c := NewCPACollector(CPAConfig{})
+		c.nowFn = func() time.Time { return time.Unix(nowSec, 0) }
+		c.histStore = &cpaHistoryStore{
+			UpdatedAtSec: nowSec,
+			Accounts: map[string]*cpaAccountHistoryStore{
+				"ag-ultra-1": {
+					PublicID: "ag-ultra-1",
+					Tier:     "Ultra",
+					Windows: map[string]*cpaWindowHistory{
+						"gemini_weekly": {
+							Key:             "gemini_weekly",
+							Group:           "gemini",
+							Label:           "Gemini",
+							WindowKind:      "7d",
+							DurationSeconds: dur7d,
+							Remaining:       64.922,
+							ResetSec:        realReset,
+							RawResetSec:     realReset,
+							ObservedSec:     glitchT + 4*3600,
+							Points:          pts,
+						},
+					},
+				},
+			},
+		}
+
+		resp, ok := c.GetAccountHistory("ag-ultra-1", "7d", "8d")
+		if !ok || len(resp.Series) != 1 {
+			t.Fatalf("GetAccountHistory failed: ok=%v resp=%+v", ok, resp)
+		}
+		s := resp.Series[0]
+
+		// Only the real cycle reset must remain; fake glitch reset must be eliminated.
+		if len(s.CycleResets) != 1 || s.CycleResets[0] != realCycleStart+600 {
+			t.Fatalf("CycleResets = %v, want [%d]", s.CycleResets, realCycleStart+600)
+		}
+		// No 100% spike point may remain in returned Points.
+		for _, pt := range s.Points {
+			if int64(pt[0]) == glitchT || pt[1] >= 99.999 {
+				t.Fatalf("glitch spike leaked into Points: %v", pt)
+			}
+		}
+		// Effective resets must transition strictly oldReset -> realReset with no glitchReset blip.
+		if len(s.Resets) != 2 || s.Resets[0][1] != oldReset || s.Resets[1][1] != realReset {
+			t.Fatalf("Resets = %v, want 2 clean entries [%d, %d]", s.Resets, oldReset, realReset)
+		}
+	})
+
+	t.Run("multi-point unopened 100% glitch burst is purified after recovery", func(t *testing.T) {
+		reset1 := base + 5*86400
+		pts := []lampHistoryPoint{
+			{T: base, R: 44.597, X: reset1},
+			{T: base + 900, R: 44.466, X: reset1},
+			{T: base + 1560, R: 100.000, X: base + 1560 + dur7d}, // unopened glitch #1
+			{T: base + 1800, R: 100.000, X: base + 1800 + dur7d}, // unopened glitch #2
+			{T: base + 13*3600, R: 46.606, X: reset1},            // recovers to original reset1
+			{T: base + 14*3600, R: 46.158, X: reset1},
+		}
+		clean, trimmed := sanitizeHistoryPoints(pts, base+15*3600, dur7d)
+		if trimmed {
+			t.Fatalf("expected post-recovery purification (tailTrimmed=false), got true")
+		}
+		if len(clean) != 4 {
+			t.Fatalf("len(clean) = %d, want 4: %+v", len(clean), clean)
+		}
+		for _, p := range clean {
+			if p.R >= 99.999 {
+				t.Fatalf("unopened glitch point remained: %+v", p)
+			}
+		}
+	})
+
+	t.Run("same-reset_at spike reverts vs persistent refill preserved", func(t *testing.T) {
+		reset1 := base + 5*86400
+		spikePts := []lampHistoryPoint{
+			{T: base, R: 66.3, X: reset1},
+			{T: base + 900, R: 100.0, X: reset1},
+			{T: base + 1200, R: 65.9, X: reset1},
+		}
+		cleanSpike, _ := sanitizeHistoryPoints(spikePts, base+1800, dur7d)
+		if len(cleanSpike) != 2 || cleanSpike[0].R != 66.3 || cleanSpike[1].R != 65.9 {
+			t.Fatalf("same-reset spike not removed: %+v", cleanSpike)
+		}
+
+		// Real persistent refill (stays 100% across >= 15m) must NOT be stripped.
+		refillPts := []lampHistoryPoint{
+			{T: base, R: 1.01, X: reset1},
+			{T: base + 900, R: 100.0, X: reset1},
+			{T: base + 1800, R: 100.0, X: reset1},
+			{T: base + 2700, R: 100.0, X: reset1},
+		}
+		cleanRefill, trimmed := sanitizeHistoryPoints(refillPts, base+3600, dur7d)
+		if trimmed || len(cleanRefill) != 4 {
+			t.Fatalf("persistent refill wrongly altered: trimmed=%v len=%d pts=%+v", trimmed, len(cleanRefill), cleanRefill)
+		}
+	})
+
+	t.Run("unconfirmed premature tail glitches are suppressed before recovery arrives", func(t *testing.T) {
+		realReset := base + 5*86400 + 10*3600
+		anchorT := base + 3600
+
+		cases := []struct {
+			name string
+			tail []lampHistoryPoint
+		}{
+			{
+				name: "shifted incomplete reset_at at tail (12/03 signature)",
+				tail: []lampHistoryPoint{
+					{T: anchorT + 900, R: 100.0, X: realReset + 5*3600 + 18*60},
+				},
+			},
+			{
+				name: "unchanged old reset_at on premature 100% tail",
+				tail: []lampHistoryPoint{
+					{T: anchorT + 900, R: 100.0, X: realReset},
+				},
+			},
+			{
+				name: "missing reset_at on premature 100% tail",
+				tail: []lampHistoryPoint{
+					{T: anchorT + 900, R: 100.0, X: 0},
+				},
+			},
+			{
+				name: "2-point unopened sliding 100% burst within <10m at tail",
+				tail: []lampHistoryPoint{
+					{T: anchorT + 660, R: 100.0, X: anchorT + 660 + dur7d},
+					{T: anchorT + 900, R: 100.0, X: anchorT + 900 + dur7d},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				pts := append([]lampHistoryPoint{
+					{T: anchorT - 900, R: 66.8, X: realReset},
+					{T: anchorT, R: 66.304, X: realReset},
+				}, tc.tail...)
+				nowSec := tc.tail[len(tc.tail)-1].T + 30
+
+				clean, trimmed := sanitizeHistoryPoints(pts, nowSec, dur7d)
+				if !trimmed || len(clean) != 2 || clean[1].T != anchorT || clean[1].R != 66.304 {
+					t.Fatalf("tail glitch not trimmed: trimmed=%v clean=%+v", trimmed, clean)
+				}
+
+				// Verify GetAccountHistory also reconciles Remaining/ResetSec/ObservedSec and stable ETag.
+				c := NewCPACollector(CPAConfig{})
+				c.nowFn = func() time.Time { return time.Unix(nowSec, 0) }
+				lastGlitch := tc.tail[len(tc.tail)-1]
+				c.histStore = &cpaHistoryStore{
+					UpdatedAtSec: nowSec,
+					Accounts: map[string]*cpaAccountHistoryStore{
+						"ag-ultra-1": {
+							PublicID: "ag-ultra-1",
+							Tier:     "Ultra",
+							Windows: map[string]*cpaWindowHistory{
+								"gemini_weekly": {
+									Key:             "gemini_weekly",
+									Group:           "gemini",
+									Label:           "Gemini",
+									WindowKind:      "7d",
+									DurationSeconds: dur7d,
+									Remaining:       lastGlitch.R,
+									ResetSec:        lastGlitch.X,
+									RawResetSec:     lastGlitch.X,
+									ObservedSec:     lastGlitch.T,
+									Points:          pts,
+								},
+							},
+						},
+					},
+				}
+
+				resp1, ok := c.GetAccountHistory("ag-ultra-1", "7d", "8d")
+				if !ok || len(resp1.Series) != 1 {
+					t.Fatalf("GetAccountHistory failed")
+				}
+				s := resp1.Series[0]
+				if s.Remaining != 66.304 || s.ResetSec != realReset || s.ObservedSec != anchorT || len(s.CycleResets) != 0 {
+					t.Fatalf("history tail reconciliation failed: rem=%v reset=%d obs=%d cycleResets=%v", s.Remaining, s.ResetSec, s.ObservedSec, s.CycleResets)
+				}
+				etag1, err := computeHistorySemanticETag(resp1)
+				if err != nil || etag1 == "" {
+					t.Fatalf("computeHistorySemanticETag failed: %v", err)
+				}
+
+				// Advancing wall-clock time without new samples MUST keep semantic ETag deterministic.
+				c.nowFn = func() time.Time { return time.Unix(nowSec+1800, 0) }
+				c.histStore.UpdatedAtSec = nowSec + 1800
+				resp2, _ := c.GetAccountHistory("ag-ultra-1", "7d", "8d")
+				etag2, _ := computeHistorySemanticETag(resp2)
+				if etag1 != etag2 {
+					t.Fatalf("semantic ETag drifted during tail-glitch hold: %q != %q", etag1, etag2)
+				}
+			})
+		}
+	})
+
+	t.Run("real resets (on-time, sleep-wake, early consumed, confirmed early unopened) are never suppressed", func(t *testing.T) {
+		// 1. On-time 5h reset at tail
+		r1 := base + 3600
+		r2 := r1 + dur5h
+		onTimePts := []lampHistoryPoint{
+			{T: r1 - 30, R: 72.5, X: r1},
+			{T: r1 + 30, R: 100.0, X: r2},
+		}
+		if clean, trimmed := sanitizeHistoryPoints(onTimePts, r1+60, dur5h); trimmed || len(clean) != 2 {
+			t.Fatalf("on-time reset wrongly trimmed: trimmed=%v clean=%+v", trimmed, clean)
+		}
+
+		// 2. Sleep/wake reset across a multi-hour gap
+		sleepWakePts := []lampHistoryPoint{
+			{T: r1 - 1800, R: 40.0, X: r1},
+			{T: r1 + 8*3600, R: 100.0, X: r1 + 8*3600 + dur5h},
+		}
+		if clean, trimmed := sanitizeHistoryPoints(sleepWakePts, r1+8*3600+30, dur5h); trimmed || len(clean) != 2 {
+			t.Fatalf("sleep/wake reset wrongly trimmed: trimmed=%v clean=%+v", trimmed, clean)
+		}
+
+		// 3. Real early reset with full-cycle reset_at and immediate consumption (12/01 pattern)
+		oldWeeklyReset := base + 2*86400
+		newWeeklyStart := base + 3600
+		newWeeklyReset := newWeeklyStart + dur7d - 600
+		earlyConsumedPts := []lampHistoryPoint{
+			{T: newWeeklyStart - 900, R: 7.411, X: oldWeeklyReset},
+			{T: newWeeklyStart, R: 98.940, X: newWeeklyReset},
+		}
+		if clean, trimmed := sanitizeHistoryPoints(earlyConsumedPts, newWeeklyStart+30, dur7d); trimmed || len(clean) != 2 {
+			t.Fatalf("real early consumed reset wrongly trimmed: trimmed=%v clean=%+v", trimmed, clean)
+		}
+
+		// 4. Real early reset to unopened 100% once confirmed 15m later
+		earlyUnopenedConfirmed := []lampHistoryPoint{
+			{T: newWeeklyStart - 900, R: 55.5, X: oldWeeklyReset},
+			{T: newWeeklyStart, R: 100.0, X: newWeeklyStart + dur7d},
+			{T: newWeeklyStart + 900, R: 100.0, X: newWeeklyStart + 900 + dur7d},
+		}
+		if clean, trimmed := sanitizeHistoryPoints(earlyUnopenedConfirmed, newWeeklyStart+930, dur7d); trimmed || len(clean) != 3 {
+			t.Fatalf("confirmed early unopened reset wrongly trimmed: trimmed=%v clean=%+v", trimmed, clean)
+		}
+	})
+
+	t.Run("reconcileLiveWindowsWithHistory protects live snapshot window against tail glitch", func(t *testing.T) {
+		realReset := base + 5*86400
+		anchorT := base + 3600
+		glitchT := anchorT + 900
+		glitchReset := realReset + 5*3600 + 18*60
+
+		acc := &internalCPAAccount{
+			publicID: "ag-ultra-1",
+			windows: []internalCPAWindow{
+				{
+					key:              "gemini_weekly",
+					durationSeconds:  dur7d,
+					remainingPercent: 100.0,
+					resetAtMs:        glitchReset * 1000,
+					observedAtMs:     glitchT * 1000,
+				},
+			},
+		}
+		collected := map[string]map[string][]lampHistoryPoint{
+			"ag-ultra-1": {
+				"gemini_weekly": {
+					{T: anchorT - 900, R: 66.8, X: realReset},
+					{T: anchorT, R: 66.304, X: realReset},
+					{T: glitchT, R: 100.0, X: glitchReset},
+				},
+			},
+		}
+
+		reconcileLiveWindowsWithHistory([]*internalCPAAccount{acc}, collected, glitchT+30, (glitchT+30)*1000)
+		w := acc.windows[0]
+		if w.remainingPercent != 66.304 || w.resetAtMs != realReset*1000 || w.observedAtMs != anchorT*1000 {
+			t.Fatalf("live window not reconciled from tail glitch: rem=%v resetMs=%d obsMs=%d", w.remainingPercent, w.resetAtMs, w.observedAtMs)
+		}
+	})
+}
+
 
 

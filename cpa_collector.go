@@ -176,16 +176,20 @@ type internalCPAAccount struct {
 }
 
 const (
-	cpampRecentBucketCount   = 20
-	cpampRecentWindowMinutes = 200
-	lampMaxHistoryDays       = 37 // cover 36d + TZ margin
-	lampResetDriftSec        = 60
-	lampResetJumpPercent     = 5.0
-	lampDefaultStepSec       = 900 // 15 minutes
-	modelPricesCacheTTL      = 10 * time.Minute
-	analyticsMinRefreshGap   = 15 * time.Second
-	analyticsIdleRefreshTTL  = 5 * time.Minute
-	analyticsWindowAlignMs   = 5 * 60 * 1000
+	cpampRecentBucketCount    = 20
+	cpampRecentWindowMinutes  = 200
+	lampMaxHistoryDays        = 37 // cover 36d + TZ margin
+	lampResetDriftSec         = 60
+	lampResetJumpPercent      = 5.0
+	lampDefaultStepSec        = 900 // 15 minutes
+	lampGlitchMaxPoints       = 6
+	lampGlitchMaxSpanSec      = 2 * 3600
+	lampTailUnconfirmedPoints = 2
+	lampTailConfirmSpanSec    = 600 // 10 minutes
+	modelPricesCacheTTL       = 10 * time.Minute
+	analyticsMinRefreshGap    = 15 * time.Second
+	analyticsIdleRefreshTTL   = 5 * time.Minute
+	analyticsWindowAlignMs    = 5 * 60 * 1000
 )
 
 type lampParsedSample struct {
@@ -666,6 +670,11 @@ func (c *CPACollector) Collect(ctx context.Context) AntigravityPool {
 		acc.windows = buildAccountWindows(acc.authIndex, acc.tier, lampState, prioState, nowMs)
 	}
 
+	// 4b. Pre-load cached 36-day lamplighter history and reconcile live windows against
+	// unconfirmed premature false-reset tail glitches before CPAMP forecast / post-sample delta.
+	collectedHistory := c.collectHistoryPointsByAccount(filtered, now.Unix())
+	reconcileLiveWindowsWithHistory(filtered, collectedHistory, now.Unix(), nowMs)
+
 	// 5. Query CPAMP account-history & account-window-usage BEFORE refreshing history store
 	// so post-sample delta / estimated_remaining_percent can be surfaced on history series.
 	if adminKey != "" && pool.CPAMPStatus == "ok" && len(filtered) > 0 {
@@ -687,8 +696,8 @@ func (c *CPACollector) Collect(ctx context.Context) AntigravityPool {
 		}
 	}
 
-	// 6. Refresh 36-day lamplighter history store in memory (archived daily files cached by size+mtime)
-	c.refreshHistoryStore(filtered, now)
+	// 6. Refresh 36-day lamplighter history store in memory (reusing pre-loaded cached samples)
+	c.refreshHistoryStoreWithCollected(filtered, collectedHistory, now)
 
 	// 7. Build strictly sanitized public DTOs and summary
 	winSum := map[string]float64{}
@@ -1306,53 +1315,45 @@ func (c *CPACollector) loadLamplighterHistoryFiles(histDir string) ([]lampParsed
 	return all, nil
 }
 
-func (c *CPACollector) refreshHistoryStore(accounts []*internalCPAAccount, now time.Time) {
-	nowSec := now.Unix()
-	store := &cpaHistoryStore{
-		UpdatedAtSec: nowSec,
-		Accounts:     make(map[string]*cpaAccountHistoryStore, len(accounts)),
-	}
-	if len(accounts) == 0 {
-		c.histStoreMu.Lock()
-		c.histStore = store
-		c.histStoreMu.Unlock()
-		return
-	}
+type lampWinMetaDef struct {
+	key             string
+	group           string
+	label           string
+	windowKind      string
+	durationSeconds int64
+}
 
-	type winMetaDef struct {
-		key             string
-		group           string
-		label           string
-		windowKind      string
-		durationSeconds int64
-	}
-	byRawWindow := map[string]winMetaDef{
-		"gemini-5h":               {key: "gemini_5h", group: "gemini", label: "Gemini", windowKind: "5h", durationSeconds: 5 * 3600},
-		"3p-5h":                   {key: "claude_5h", group: "claude", label: "Claude / GPT", windowKind: "5h", durationSeconds: 5 * 3600},
-		"gemini-weekly":           {key: "gemini_weekly", group: "gemini", label: "Gemini", windowKind: "7d", durationSeconds: 7 * 86400},
-		"3p-weekly":               {key: "claude_weekly", group: "claude", label: "Claude / GPT", windowKind: "7d", durationSeconds: 7 * 86400},
-		"gemini-argon-wtu-weekly": {key: "argon_weekly", group: "argon", label: "Gemini 4 Argon", windowKind: "7d", durationSeconds: 7 * 86400},
-	}
-	byKey := map[string]winMetaDef{}
-	for _, m := range byRawWindow {
+var lampWindowMetaByRaw = map[string]lampWinMetaDef{
+	"gemini-5h":               {key: "gemini_5h", group: "gemini", label: "Gemini", windowKind: "5h", durationSeconds: 5 * 3600},
+	"3p-5h":                   {key: "claude_5h", group: "claude", label: "Claude / GPT", windowKind: "5h", durationSeconds: 5 * 3600},
+	"gemini-weekly":           {key: "gemini_weekly", group: "gemini", label: "Gemini", windowKind: "7d", durationSeconds: 7 * 86400},
+	"3p-weekly":               {key: "claude_weekly", group: "claude", label: "Claude / GPT", windowKind: "7d", durationSeconds: 7 * 86400},
+	"gemini-argon-wtu-weekly": {key: "argon_weekly", group: "argon", label: "Gemini 4 Argon", windowKind: "7d", durationSeconds: 7 * 86400},
+}
+
+func lampWindowMetaByKeyMap() map[string]lampWinMetaDef {
+	byKey := make(map[string]lampWinMetaDef, len(lampWindowMetaByRaw))
+	for _, m := range lampWindowMetaByRaw {
 		byKey[m.key] = m
+	}
+	return byKey
+}
+
+func (c *CPACollector) collectHistoryPointsByAccount(accounts []*internalCPAAccount, nowSec int64) map[string]map[string][]lampHistoryPoint {
+	collected := make(map[string]map[string][]lampHistoryPoint, len(accounts))
+	if len(accounts) == 0 || strings.TrimSpace(c.cfg.LamplighterDir) == "" {
+		return collected
 	}
 
 	accByIdx := make(map[string]*internalCPAAccount, len(accounts))
 	for _, acc := range accounts {
 		accByIdx[acc.authIndex] = acc
-		store.Accounts[acc.publicID] = &cpaAccountHistoryStore{
-			PublicID: acc.publicID,
-			Tier:     acc.tier,
-			Windows:  map[string]*cpaWindowHistory{},
-		}
 	}
 
 	histDir := filepath.Join(c.cfg.LamplighterDir, "history")
 	samples, _ := c.loadLamplighterHistoryFiles(histDir)
 	cutoffSec := nowSec - int64(lampMaxHistoryDays)*86400
 
-	collected := make(map[string]map[string][]lampHistoryPoint, len(accounts))
 	for _, smp := range samples {
 		if smp.T < cutoffSec {
 			continue
@@ -1366,7 +1367,7 @@ func (c *CPACollector) refreshHistoryStore(accounts []*internalCPAAccount, now t
 				continue
 			}
 		}
-		meta, ok := byRawWindow[smp.Window]
+		meta, ok := lampWindowMetaByRaw[smp.Window]
 		if !ok {
 			continue
 		}
@@ -1378,6 +1379,110 @@ func (c *CPACollector) refreshHistoryStore(accounts []*internalCPAAccount, now t
 			R: smp.R,
 			X: smp.X,
 		})
+	}
+
+	// Sort and deduplicate each window sequence by timestamp once so both live-window
+	// reconciliation and history store refresh operate on canonical time-ordered series.
+	for _, winMap := range collected {
+		for wk, pts := range winMap {
+			if len(pts) > 1 {
+				sort.Slice(pts, func(i, j int) bool { return pts[i].T < pts[j].T })
+				dedup := make([]lampHistoryPoint, 0, len(pts))
+				for _, p := range pts {
+					if len(dedup) > 0 && dedup[len(dedup)-1].T == p.T {
+						dedup[len(dedup)-1] = p
+					} else {
+						dedup = append(dedup, p)
+					}
+				}
+				winMap[wk] = dedup
+			}
+		}
+	}
+	return collected
+}
+
+// reconcileLiveWindowsWithHistory guards real-time snapshot windows and CPAMP forecast bases
+// when an unconfirmed premature false-reset glitch (e.g. transient 100% with contradictory or
+// unopened reset_at mid-cycle) sits at the very tail of lamplighter state/history.
+func reconcileLiveWindowsWithHistory(accounts []*internalCPAAccount, collected map[string]map[string][]lampHistoryPoint, nowSec, nowMs int64) {
+	if len(accounts) == 0 || len(collected) == 0 {
+		return
+	}
+	for _, acc := range accounts {
+		winHist := collected[acc.publicID]
+		if len(winHist) == 0 {
+			continue
+		}
+		for i := range acc.windows {
+			w := &acc.windows[i]
+			pts := winHist[w.key]
+			if len(pts) == 0 || w.durationSeconds <= 0 {
+				continue
+			}
+			obsSec := w.observedAtMs / 1000
+			if obsSec <= 0 {
+				obsSec = nowSec
+			}
+			rawResetSec := w.resetAtMs / 1000
+			allowAppend := !w.fromPriority || w.priorityResetOrExhausted
+
+			combined := pts
+			if allowAppend && obsSec > pts[len(pts)-1].T+30 {
+				combined = make([]lampHistoryPoint, len(pts)+1)
+				copy(combined, pts)
+				combined[len(pts)] = lampHistoryPoint{
+					T: obsSec,
+					R: round3(clampPercent(w.remainingPercent)),
+					X: rawResetSec,
+				}
+			}
+			toSec := nowSec
+			if combined[len(combined)-1].T > toSec {
+				toSec = combined[len(combined)-1].T
+			}
+			cleanPts, tailTrimmed := sanitizeHistoryPoints(combined, toSec, w.durationSeconds)
+			if !tailTrimmed || len(cleanPts) == 0 {
+				continue
+			}
+			lastGood := cleanPts[len(cleanPts)-1]
+			if obsSec > lastGood.T {
+				w.remainingPercent = lastGood.R
+				w.resetAtMs = lastGood.X * 1000
+				w.observedAtMs = lastGood.T * 1000
+				w.stale = w.resetAtMs > 0 && w.resetAtMs <= nowMs
+				w.fromPriority = false
+				w.priorityResetOrExhausted = false
+			}
+		}
+	}
+}
+
+func (c *CPACollector) refreshHistoryStore(accounts []*internalCPAAccount, now time.Time) {
+	collected := c.collectHistoryPointsByAccount(accounts, now.Unix())
+	c.refreshHistoryStoreWithCollected(accounts, collected, now)
+}
+
+func (c *CPACollector) refreshHistoryStoreWithCollected(accounts []*internalCPAAccount, collected map[string]map[string][]lampHistoryPoint, now time.Time) {
+	nowSec := now.Unix()
+	store := &cpaHistoryStore{
+		UpdatedAtSec: nowSec,
+		Accounts:     make(map[string]*cpaAccountHistoryStore, len(accounts)),
+	}
+	if len(accounts) == 0 {
+		c.histStoreMu.Lock()
+		c.histStore = store
+		c.histStoreMu.Unlock()
+		return
+	}
+
+	byKey := lampWindowMetaByKeyMap()
+	for _, acc := range accounts {
+		store.Accounts[acc.publicID] = &cpaAccountHistoryStore{
+			PublicID: acc.publicID,
+			Tier:     acc.tier,
+			Windows:  map[string]*cpaWindowHistory{},
+		}
 	}
 
 	for _, acc := range accounts {
@@ -1401,19 +1506,9 @@ func (c *CPACollector) refreshHistoryStore(accounts []*internalCPAAccount, now t
 			if !ok {
 				continue
 			}
-			pts := collected[acc.publicID][wk]
-			if len(pts) > 1 {
-				sort.Slice(pts, func(i, j int) bool { return pts[i].T < pts[j].T })
-				dedup := make([]lampHistoryPoint, 0, len(pts))
-				for _, p := range pts {
-					if len(dedup) > 0 && dedup[len(dedup)-1].T == p.T {
-						dedup[len(dedup)-1] = p
-					} else {
-						dedup = append(dedup, p)
-					}
-				}
-				pts = dedup
-			}
+			rawPts := collected[acc.publicID][wk]
+			pts := make([]lampHistoryPoint, len(rawPts))
+			copy(pts, rawPts)
 
 			wh := &cpaWindowHistory{
 				Key:             meta.key,
@@ -1451,12 +1546,15 @@ func (c *CPACollector) refreshHistoryStore(accounts []*internalCPAAccount, now t
 					})
 				}
 			} else if len(pts) > 0 {
-				last := pts[len(pts)-1]
-				wh.Remaining = last.R
-				wh.ObservedSec = last.T
-				wh.RawResetSec = last.X
-				if last.X > nowSec {
-					wh.ResetSec = effectiveResetSec(last.T, last.R, last.X, meta.durationSeconds)
+				cleanPts, _ := sanitizeHistoryPoints(pts, nowSec, meta.durationSeconds)
+				if len(cleanPts) > 0 {
+					last := cleanPts[len(cleanPts)-1]
+					wh.Remaining = last.R
+					wh.ObservedSec = last.T
+					wh.RawResetSec = last.X
+					if last.X > nowSec {
+						wh.ResetSec = effectiveResetSec(last.T, last.R, last.X, meta.durationSeconds)
+					}
 				}
 			}
 
@@ -1527,7 +1625,7 @@ func (c *CPACollector) GetAccountHistory(accountID, windowKind, rangeName string
 	}
 
 	normWin, normRange, spanSec, bucketSec := resolveHistoryRange(windowKind, rangeName)
-	toSec := time.Now().Unix()
+	toSec := c.now().Unix()
 	if store.UpdatedAtSec > toSec {
 		toSec = store.UpdatedAtSec
 	}
@@ -1556,22 +1654,43 @@ func (c *CPACollector) GetAccountHistory(accountID, windowKind, rangeName string
 		if !exists {
 			continue
 		}
-		eff := resolveEffectiveResetTimeline(wh.Points, toSec, wh.DurationSeconds)
-		sampled := downsampleHistoryPoints(wh.Points, eff, fromSec, toSec, bucketSec)
+		cleanPts, tailTrimmed := sanitizeHistoryPoints(wh.Points, toSec, wh.DurationSeconds)
+		eff := resolveEffectiveResetTimeline(cleanPts, toSec, wh.DurationSeconds)
+		sampled := downsampleHistoryPoints(cleanPts, eff, fromSec, toSec, bucketSec)
 
 		pts := make([][2]float64, len(sampled))
 		for i, p := range sampled {
 			pts[i] = [2]float64{float64(p.T), p.R}
 		}
 		cycleResets := extractCycleResets(sampled)
-		resets := extractEffectiveResets(wh.Points, eff, fromSec, toSec, wh.DurationSeconds)
+		resets := extractEffectiveResets(cleanPts, eff, fromSec, toSec, wh.DurationSeconds)
+
+		remaining := wh.Remaining
+		rawResetSec := wh.RawResetSec
+		observedSec := wh.ObservedSec
+		resetSec := wh.ResetSec
+		allowEstimate := true
+
+		if tailTrimmed && len(cleanPts) > 0 {
+			last := cleanPts[len(cleanPts)-1]
+			if observedSec > last.T {
+				remaining = last.R
+				observedSec = last.T
+				rawResetSec = last.X
+				if last.X > toSec {
+					resetSec = effectiveResetSec(last.T, last.R, last.X, wh.DurationSeconds)
+				} else {
+					resetSec = 0
+				}
+				allowEstimate = false
+			}
+		}
 
 		// Re-check effective reset against current time; honor tail-protected timeline if consistent
-		resetSec := wh.ResetSec
-		if resetSec == 0 && len(wh.Points) > 0 {
-			for i := len(wh.Points) - 1; i >= 0; i-- {
-				if wh.Points[i].T <= toSec {
-					if eff[i] > toSec && (wh.RawResetSec == 0 || absInt64(eff[i]-wh.RawResetSec) <= lampResetDriftSec) {
+		if resetSec == 0 && len(cleanPts) > 0 {
+			for i := len(cleanPts) - 1; i >= 0; i-- {
+				if cleanPts[i].T <= toSec {
+					if eff[i] > toSec && (rawResetSec == 0 || absInt64(eff[i]-rawResetSec) <= lampResetDriftSec) {
 						resetSec = eff[i]
 					}
 					break
@@ -1584,7 +1703,7 @@ func (c *CPACollector) GetAccountHistory(accountID, windowKind, rangeName string
 
 		var estPoint []float64
 		var postSampleReqs *int64
-		if wh.HasPostSampleCheck && !wh.Stale {
+		if allowEstimate && wh.HasPostSampleCheck && !wh.Stale {
 			postSampleReqs = int64Ptr(wh.PostSampleRequests)
 			if len(sampled) > 0 {
 				lastP := sampled[len(sampled)-1]
@@ -1607,10 +1726,10 @@ func (c *CPACollector) GetAccountHistory(accountID, windowKind, rangeName string
 			Group:              wh.Group,
 			Label:              wh.Label,
 			DurationSeconds:    wh.DurationSeconds,
-			Remaining:          wh.Remaining,
+			Remaining:          remaining,
 			ResetSec:           resetSec,
-			RawResetSec:        wh.RawResetSec,
-			ObservedSec:        wh.ObservedSec,
+			RawResetSec:        rawResetSec,
+			ObservedSec:        observedSec,
 			Points:             pts,
 			Resets:             resets,
 			CycleResets:        cycleResets,
@@ -1624,6 +1743,186 @@ func (c *CPACollector) GetAccountHistory(accountID, windowKind, rangeName string
 type resolvedHistoryPoint struct {
 	lampHistoryPoint
 	Eff int64
+}
+
+// sanitizeHistoryPoints purifies a time-ordered sample sequence against transient upstream
+// false-reset spikes (e.g. brief 100% glitch with shifted/unopened/missing reset_at that later
+// reverts to the original cycle, or an unconfirmed premature false-reset glitch sitting at the
+// tail). All decisions depend strictly on sample values/timestamps (never wall-clock elapsed
+// time since the last sample) so semantic ETags remain deterministic between samples.
+func sanitizeHistoryPoints(pts []lampHistoryPoint, toSec, durationSec int64) ([]lampHistoryPoint, bool) {
+	n := 0
+	for n < len(pts) && pts[n].T <= toSec {
+		n++
+	}
+	view := pts[:n]
+	if len(view) < 2 || durationSec <= 0 {
+		out := make([]lampHistoryPoint, len(view))
+		copy(out, view)
+		return out, false
+	}
+
+	maxBurstSpan := int64(lampGlitchMaxSpanSec)
+	halfDur := durationSec / 2
+	if halfDur < 1800 {
+		halfDur = 1800
+	}
+	if halfDur < maxBurstSpan {
+		maxBurstSpan = halfDur
+	}
+
+	// Pass 1: Strip sandwiched transient false-reset / spike bursts that revert to the
+	// exact same anchored cycle (or original trajectory when reset_at is absent).
+	out := make([]lampHistoryPoint, 0, len(view))
+	for i := 0; i < len(view); {
+		if len(out) == 0 {
+			out = append(out, view[i])
+			i++
+			continue
+		}
+		prev := out[len(out)-1]
+		cur := view[i]
+		prevEff := effectiveResetSec(prev.T, prev.R, prev.X, durationSec)
+		skipped := false
+
+		if prevEff > 0 {
+			xDiverged := cur.X <= 0 || absInt64(cur.X-prev.X) > lampResetDriftSec
+			rSpikedEarly := (cur.R-prev.R) >= lampResetJumpPercent && cur.T < prevEff-lampResetDriftSec
+			if xDiverged || rSpikedEarly {
+				maxJ := i + lampGlitchMaxPoints
+				if maxJ >= len(view) {
+					maxJ = len(view) - 1
+				}
+				for j := i + 1; j <= maxJ; j++ {
+					if view[j-1].T-view[i].T > maxBurstSpan {
+						break
+					}
+					nxt := view[j]
+					nxtEff := effectiveResetSec(nxt.T, nxt.R, nxt.X, durationSec)
+					if nxtEff > 0 && absInt64(nxt.X-prev.X) <= lampResetDriftSec {
+						allXDiverged := true
+						for k := i; k < j; k++ {
+							if view[k].X > 0 && absInt64(view[k].X-prev.X) <= lampResetDriftSec {
+								allXDiverged = false
+								break
+							}
+						}
+						allRSpiked := nxt.R <= prev.R+lampResetJumpPercent
+						if allRSpiked {
+							for k := i; k < j; k++ {
+								if view[k].R-prev.R < lampResetJumpPercent || view[k].R-nxt.R < lampResetJumpPercent {
+									allRSpiked = false
+									break
+								}
+							}
+						}
+						if allXDiverged || allRSpiked {
+							i = j
+							skipped = true
+							break
+						}
+					}
+				}
+			}
+		} else if prev.X <= 0 && prev.R < 95.0 && cur.R >= 99.999 && cur.X <= 0 {
+			maxJ := i + 2
+			if maxJ >= len(view) {
+				maxJ = len(view) - 1
+			}
+			for j := i + 1; j <= maxJ; j++ {
+				if view[j].T-view[i].T > 1800 {
+					break
+				}
+				nxt := view[j]
+				if nxt.X <= 0 && nxt.R <= prev.R+2.0 {
+					allFullMissingX := true
+					for k := i; k < j; k++ {
+						if view[k].X > 0 || view[k].R < 99.999 {
+							allFullMissingX = false
+							break
+						}
+					}
+					if allFullMissingX {
+						i = j
+						skipped = true
+						break
+					}
+				}
+			}
+		}
+
+		if !skipped {
+			out = append(out, cur)
+			i++
+		}
+	}
+
+	// Pass 2: Guard against an unconfirmed premature false-reset glitch sitting at the tail
+	// (before recovery arrives). Real on-time resets, sleep/wake resets, real early resets with
+	// valid full-cycle reset_at & consumption, and sustained (>= 10m or >= 3 samples) early
+	// resets are never suppressed.
+	tailTrimmed := false
+	maxPrematureLag := durationSec / 10
+	if maxPrematureLag < 3600 {
+		maxPrematureLag = 3600
+	}
+	unopenedEarlyMargin := durationSec / 20
+	if unopenedEarlyMargin < 900 {
+		unopenedEarlyMargin = 900
+	}
+
+	maxTail := lampTailUnconfirmedPoints
+	if maxTail > len(out)-1 {
+		maxTail = len(out) - 1
+	}
+	for k := maxTail; k >= 1; k-- {
+		split := len(out) - k
+		anchor := out[split-1]
+		tail := out[split:]
+		anchorEff := effectiveResetSec(anchor.T, anchor.R, anchor.X, durationSec)
+		if anchorEff <= 0 || anchor.R >= 99.999 {
+			continue
+		}
+		if tail[0].T >= anchorEff-2*lampResetDriftSec {
+			continue
+		}
+		if tail[len(tail)-1].T-tail[0].T >= lampTailConfirmSpanSec {
+			continue
+		}
+
+		// Signature T1: Premature jump whose reset_at contradicts a fresh full-duration cycle
+		// (missing reset_at, still pointing to old cycle, or far shorter than a full cycle).
+		t1 := true
+		for _, p := range tail {
+			jumped := p.R >= 99.999 || (p.R-anchor.R) >= lampResetJumpPercent
+			contradictsReset := p.X <= 0 ||
+				absInt64(p.X-anchorEff) <= lampResetDriftSec ||
+				(p.X-p.T) < durationSec-maxPrematureLag
+			if !jumped || !contradictsReset {
+				t1 = false
+				break
+			}
+		}
+
+		// Signature T2: Substantially premature unconfirmed unopened sliding 100% burst.
+		t2 := tail[0].T < anchorEff-unopenedEarlyMargin
+		if t2 {
+			for _, p := range tail {
+				if p.R < 99.999 || effectiveResetSec(p.T, p.R, p.X, durationSec) != 0 {
+					t2 = false
+					break
+				}
+			}
+		}
+
+		if t1 || t2 {
+			out = out[:split]
+			tailTrimmed = true
+			break
+		}
+	}
+
+	return out, tailTrimmed
 }
 
 func resolveEffectiveResetTimeline(pts []lampHistoryPoint, toSec, durationSec int64) []int64 {
