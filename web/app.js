@@ -95,11 +95,14 @@
     selectedModel: '',
     selectedTier: 'ALL',
     aisModelGroup: 'ALL',     // ALL | USED | G4 | G3 | IMAGE
-    aisModelSort: 'default',  // default | remaining_asc
+    aisModelSort: 'default',  // default | remaining_asc | used_desc
     aisAccountSort: 'default', // default | usage | issues
     aisExpandAllFull: false,
     expandedAisAccounts: new Set(),
     collapsedTrends: loadCollapsedSet(),
+    agModelRangePrefs: new Map(),     // scopeId ('pool' | 'acc-<id>') -> { range: '24h' | 'all', picked: boolean }
+    expandedAgModelLists: new Set(),  // `${scopeId}|${range}` -> expanded beyond Top 5
+    expandedAgAccModels: new Set(),   // accId -> expanded per-account model breakdown
     chartPrefs: new Map(),    // accId -> { window, range5h, range7d, selectedGroup, userPickedGroup }
     historyCache: new Map(),  // "accId|win|range" -> { data, etag, fetchedAt, fingerprint, loading, error }
     snapshotEtags: { full: '', summary: '' },
@@ -1622,6 +1625,152 @@
     `;
   }
 
+  function agModelFamilyStyle(modelName) {
+    const m = String(modelName || '').toLowerCase();
+    if (m.includes('claude')) {
+      return {
+        dot: 'var(--fam-claude-a)',
+        bar: 'linear-gradient(90deg, var(--fam-claude-a), var(--fam-claude-b))',
+      };
+    }
+    if (m.includes('argon')) {
+      return {
+        dot: 'var(--fam-argon-a)',
+        bar: 'linear-gradient(90deg, var(--fam-argon-a), var(--fam-argon-b))',
+      };
+    }
+    if (m.includes('gemini')) {
+      return {
+        dot: 'var(--fam-gemini-a)',
+        bar: 'linear-gradient(90deg, var(--fam-gemini-a), var(--fam-gemini-b))',
+      };
+    }
+    return {
+      dot: 'var(--q-high)',
+      bar: 'var(--q-high-grad)',
+    };
+  }
+
+  function buildAGModelUsageTip(m) {
+    if (!m) return '';
+    const succ = Number(m.success_calls || 0);
+    const fail = Number(m.failure_calls || 0);
+    const hasHit = m.cache_hit_rate != null && Number.isFinite(m.cache_hit_rate);
+    const saved = Number(m.cache_saved_cost || 0);
+    const parts = [`成功 ${fmtInt(succ)} · 失败 ${fmtInt(fail)}`];
+    if (hasHit) {
+      parts.push(`缓存命中 ${fmtPct(m.cache_hit_rate, 1)}`);
+    } else {
+      parts.push('缓存命中 —');
+    }
+    if (saved > 0) {
+      parts.push(`缓存约省 ${fmtCost(saved)}`);
+    } else if (hasHit) {
+      parts.push('缓存约省 $0.00');
+    }
+    return parts.join(' · ');
+  }
+
+  function renderAGModelUsageCard({ scopeId, title, list24h, listAll, compact = false, collapsibleAccId = '' }) {
+    const arr24 = Array.isArray(list24h) ? list24h : [];
+    const arrAll = Array.isArray(listAll) ? listAll : [];
+    if (arr24.length === 0 && arrAll.length === 0) return '';
+
+    const pref = state.agModelRangePrefs.get(scopeId);
+    const activeRange = (pref && pref.picked) ? pref.range : (arr24.length > 0 ? '24h' : 'all');
+    const items = activeRange === '24h' ? arr24 : arrAll;
+
+    const totalReqs = items.reduce((sum, x) => sum + Number(x.requests || 0), 0);
+    const totalTokens = items.reduce((sum, x) => sum + Number(x.total_tokens || 0), 0);
+
+    const TOP_N = 5;
+    const expandKey = `${scopeId}|${activeRange}`;
+    const isExpanded = state.expandedAgModelLists.has(expandKey);
+    const hasMore = items.length > TOP_N;
+    const visible = (hasMore && !isExpanded) ? items.slice(0, TOP_N) : items;
+    const hiddenCount = Math.max(0, items.length - TOP_N);
+
+    const rowsHtml = visible.length === 0
+      ? `<div class="ag-model-empty">${activeRange === '24h' ? '近 24 小时暂无模型调用记录' : '暂无累计模型调用记录'}</div>`
+      : `
+        ${compact ? '' : `
+          <div class="ag-model-cols-head" aria-hidden="true">
+            <span>模型</span>
+            <span>调用占比</span>
+            <div class="ag-model-metrics-head">
+              <span>调用次数 (占比)</span>
+              <span>Token</span>
+              <span>估算价值</span>
+              <span>缓存命中</span>
+            </div>
+          </div>
+        `}
+        <div class="ag-model-list">
+          ${visible.map(m => {
+            const reqs = Number(m.requests || 0);
+            const tok = Number(m.total_tokens || 0);
+            const cost = Number(m.cost || 0);
+            const sharePct = totalReqs > 0
+              ? (reqs / totalReqs) * 100
+              : (totalTokens > 0 ? (tok / totalTokens) * 100 : 0);
+            const barW = sharePct > 0 ? Math.max(2, Math.min(100, sharePct)) : 0;
+            const famStyle = agModelFamilyStyle(m.model);
+            const hasHit = m.cache_hit_rate != null && Number.isFinite(m.cache_hit_rate);
+            const hitColor = cacheHitColor(hasHit ? m.cache_hit_rate : null);
+            const hitText = hasHit ? fmtPct(m.cache_hit_rate, 1) : '—';
+            const tipId = `ag-model-${scopeId}-${activeRange}-${m.model}`;
+            const tipBody = buildAGModelUsageTip(m);
+            return `
+              <div ${tipElAttrs('ag-model-row', tipId, m.model, tipBody)}>
+                <div class="ag-model-main">
+                  <span class="ag-model-dot" style="background:${famStyle.dot}"></span>
+                  <span class="ag-model-id mono">${esc(m.model)}</span>
+                </div>
+                <div class="ag-model-bar-wrap">
+                  <div class="bar-track bar-track-sm">
+                    <div class="ag-model-bar-fill" style="width:${barW.toFixed(2)}%;background:${famStyle.bar}"></div>
+                  </div>
+                </div>
+                <div class="ag-model-metrics num">
+                  <span class="ag-model-req"><strong>${fmtInt(reqs)}</strong> <span class="ag-model-share">(${fmtPct(sharePct, 1)})</span></span>
+                  <span class="ag-model-tok">${fmtCompact(tok)}</span>
+                  <span class="ag-model-cost">${fmtCost(cost)}</span>
+                  <span class="ag-model-cache" style="color:${hitColor}"><span class="ag-model-cache-lbl">缓存 </span>${hitText}</span>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `;
+
+    const expandBtnHtml = hasMore ? `
+      <button type="button" class="ag-model-expand-btn" data-ag-model-expand="${esc(expandKey)}">
+        ${isExpanded ? '收起 ▴' : `展开其余 ${fmtInt(hiddenCount)} 个模型 ▾`}
+      </button>
+    ` : '';
+
+    const wrapCls = compact ? 'ag-model-subpanel is-compact' : 'ag-model-card';
+    return `
+      <div class="${wrapCls}" data-ag-model-scope="${esc(scopeId)}">
+        <div class="ag-model-head">
+          <div class="ag-model-head-left">
+            <span class="ag-model-title">${esc(title)}</span>
+            <span class="ag-model-summary num">${fmtInt(items.length)} 个活跃模型 · ${fmtInt(totalReqs)} 次调用</span>
+          </div>
+          <div class="ag-model-head-right">
+            <div class="seg seg-sm" role="group" aria-label="模型统计时间范围">
+              <button type="button" class="${activeRange === '24h' ? 'active' : ''}" data-ag-model-range="${esc(scopeId)}" data-val="24h">近 24h</button>
+              <button type="button" class="${activeRange === 'all' ? 'active' : ''}" data-ag-model-range="${esc(scopeId)}" data-val="all">累计</button>
+            </div>
+            ${collapsibleAccId ? `<button type="button" class="lamp-collapse-btn" data-ag-acc-model-toggle="${esc(collapsibleAccId)}">收起 ▴</button>` : ''}
+          </div>
+        </div>
+        ${rowsHtml}
+        ${expandBtnHtml}
+      </div>
+    `;
+  }
+
   function renderAGSingleBento(acc, ag) {
     const tierLower = String(acc.tier || 'free').toLowerCase();
     const tierCls = 'tier-' + tierLower;
@@ -1655,6 +1804,21 @@
       ? `<div class="lamp-panel" data-lamp-panel="${esc(acc.id)}" data-permanent="1"></div>`
       : `<div class="lamp-panel"><div class="lamp-loading">暂无周期燃烧历史采样数据</div></div>`;
 
+    const sum = ag.summary || {};
+    const modelList24h = (Array.isArray(sum.model_usage_24h) && sum.model_usage_24h.length > 0)
+      ? sum.model_usage_24h
+      : (Array.isArray(h.model_usage_24h) ? h.model_usage_24h : []);
+    const modelListAll = (Array.isArray(sum.model_usage) && sum.model_usage.length > 0)
+      ? sum.model_usage
+      : (Array.isArray(h.model_usage) ? h.model_usage : []);
+    const modelCardHtml = renderAGModelUsageCard({
+      scopeId: 'pool',
+      title: '各模型调用分布',
+      list24h: modelList24h,
+      listAll: modelListAll,
+      compact: false,
+    });
+
     return `
       <div class="ag-single-shell">
         <div class="ag-hero-bar">
@@ -1679,6 +1843,7 @@
             ${rightChartHtml}
           </div>
         </div>
+        ${modelCardHtml}
       </div>
     `;
   }
@@ -1712,6 +1877,25 @@
         </div>
       `;
 
+    const hasAccModels = (Array.isArray(h.model_usage) && h.model_usage.length > 0)
+      || (Array.isArray(h.model_usage_24h) && h.model_usage_24h.length > 0);
+    const isAccModelsExpanded = state.expandedAgAccModels.has(acc.id);
+    const accModelHtml = hasAccModels ? `
+      <div>
+        ${isAccModelsExpanded
+          ? renderAGModelUsageCard({
+              scopeId: `acc-${acc.id}`,
+              title: '本号模型调用',
+              list24h: h.model_usage_24h,
+              listAll: h.model_usage,
+              compact: true,
+              collapsibleAccId: acc.id,
+            })
+          : `<button type="button" class="trend-toggle ag-acc-model-toggle" data-ag-acc-model-toggle="${esc(acc.id)}">本号模型调用 ▾</button>`
+        }
+      </div>
+    ` : '';
+
     const isCollapsed = state.collapsedTrends.has(acc.id);
     const trendHtml = acc.has_history ? `
       <div>
@@ -1740,6 +1924,7 @@
         ${statsBlock}
         ${renderWindowsSmart(acc)}
         ${recentBlock}
+        ${accModelHtml}
         ${trendHtml}
       </article>
     `;
@@ -1817,6 +2002,16 @@
       `;
     }
 
+    const poolModelCardHtml = (!isSingle && accounts.length > 0)
+      ? renderAGModelUsageCard({
+          scopeId: 'pool',
+          title: '各模型调用分布',
+          list24h: ag.summary?.model_usage_24h,
+          listAll: ag.summary?.model_usage,
+          compact: false,
+        })
+      : '';
+
     let bodyHtml = '';
     if (accounts.length === 0) {
       bodyHtml = `<div class="empty-box">当前未检测到启用中的 Antigravity 账号</div>`;
@@ -1838,6 +2033,7 @@
           <span class="section-sub num">活跃启用 ${fmtInt(ag.summary.active_accounts)} 个</span>
         </div>
         ${summaryHtml}
+        ${poolModelCardHtml}
         ${bodyHtml}
       </section>
     `;
@@ -3861,6 +4057,12 @@
         if (a.effective_percent !== b.effective_percent) return a.effective_percent - b.effective_percent;
         return (b.used_requests || 0) - (a.used_requests || 0);
       });
+    } else if (state.aisModelSort === 'used_desc') {
+      visibleModels = visibleModels.slice().sort((a, b) => {
+        const reqDiff = (b.used_requests || 0) - (a.used_requests || 0);
+        if (reqDiff !== 0) return reqDiff;
+        return (b.used_tokens || 0) - (a.used_tokens || 0);
+      });
     }
 
     const focusPillHtml = state.selectedModel ? `
@@ -3976,6 +4178,7 @@
                  <div class="m-dim-head num"><span>Token 余量</span><span>${fmtPct(dims.tokPct, 1)}</span></div>
                  <div class="m-dim-val num">${fmtCompact(m.effective_remaining_tokens)} <span style="font-weight:500;color:var(--text-3)">/ ${fmtCompact(m.limit_tokens)}</span></div>
                  <div class="bar-track bar-track-xs"><div class="bar-fill ${m.eligible_accounts === 0 ? 'bar-slate' : barColorClass(dims.tokPct)}" style="width:${dims.tokPct}%"></div></div>
+                 <div class="m-dim-note num">已用 ${fmtCompact(m.used_tokens || 0)}</div>
                </div>`
             : `<div class="m-dim-box">
                  <div class="m-dim-head"><span>已耗 Token</span><span>不限额</span></div>
@@ -4007,6 +4210,7 @@
                   <div class="m-dim-head num"><span>次数余量</span><span>${fmtPct(dims.reqPct, 1)}</span></div>
                   <div class="m-dim-val num">${fmtInt(m.effective_remaining_requests)} <span style="font-weight:500;color:var(--text-3)">/ ${fmtInt(m.limit_requests)}</span></div>
                   <div class="bar-track bar-track-xs"><div class="bar-fill ${reqBarCls}" style="width:${dims.reqPct}%"></div></div>
+                  <div class="m-dim-note num">已用 ${fmtInt(m.used_requests || 0)} 次</div>
                 </div>
                 ${mobileRightDimHtml}
               </div>
@@ -4046,6 +4250,7 @@
             <div class="seg seg-sm" role="group" aria-label="模型排序">
               <button type="button" class="${state.aisModelSort === 'default' ? 'active' : ''}" data-ais-msort="default">默认顺序</button>
               <button type="button" class="${state.aisModelSort === 'remaining_asc' ? 'active' : ''}" data-ais-msort="remaining_asc">余量升序</button>
+              <button type="button" class="${state.aisModelSort === 'used_desc' ? 'active' : ''}" data-ais-msort="used_desc">调用量降序</button>
             </div>
           </div>
         </div>
@@ -4742,6 +4947,41 @@
         const id = btn.getAttribute('data-trend-toggle');
         state.collapsedTrends.delete(id);
         saveCollapsedSet(state.collapsedTrends);
+        render();
+      });
+    });
+
+    // Antigravity model usage 24h / cumulative range switcher
+    document.querySelectorAll('[data-ag-model-range]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const scopeId = btn.getAttribute('data-ag-model-range');
+        const val = btn.getAttribute('data-val');
+        if (!scopeId || (val !== '24h' && val !== 'all')) return;
+        const cur = state.agModelRangePrefs.get(scopeId);
+        if (cur && cur.picked && cur.range === val) return;
+        state.agModelRangePrefs.set(scopeId, { range: val, picked: true });
+        render();
+      });
+    });
+
+    // Antigravity model usage Top-5 expand/collapse long-tail models
+    document.querySelectorAll('[data-ag-model-expand]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const expandKey = btn.getAttribute('data-ag-model-expand');
+        if (!expandKey) return;
+        if (state.expandedAgModelLists.has(expandKey)) state.expandedAgModelLists.delete(expandKey);
+        else state.expandedAgModelLists.add(expandKey);
+        render();
+      });
+    });
+
+    // Multi-account per-card collapsible model usage panel
+    document.querySelectorAll('[data-ag-acc-model-toggle]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const accId = btn.getAttribute('data-ag-acc-model-toggle');
+        if (!accId) return;
+        if (state.expandedAgAccModels.has(accId)) state.expandedAgAccModels.delete(accId);
+        else state.expandedAgAccModels.add(accId);
         render();
       });
     });

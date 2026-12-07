@@ -23,6 +23,17 @@ type AntigravityPool struct {
 	Accounts      []AntigravityAccount   `json:"accounts"`
 }
 
+type AntigravityModelUsage struct {
+	Model          string   `json:"model"`
+	Requests       int64    `json:"requests"`
+	SuccessCalls   int64    `json:"success_calls,omitempty"`
+	FailureCalls   int64    `json:"failure_calls,omitempty"`
+	TotalTokens    int64    `json:"total_tokens"`
+	Cost           float64  `json:"cost"`
+	CacheHitRate   *float64 `json:"cache_hit_rate,omitempty"`
+	CacheSavedCost float64  `json:"cache_saved_cost,omitempty"`
+}
+
 type AntigravityPoolSummary struct {
 	ActiveAccounts          int                        `json:"active_accounts"`
 	TierCounts              map[string]int             `json:"tier_counts"`
@@ -34,6 +45,8 @@ type AntigravityPoolSummary struct {
 	WeightedCacheHitRate24h *float64                   `json:"weighted_cache_hit_rate_24h,omitempty"` // 0..100, round2
 	TotalCacheSavedCost     float64                    `json:"total_cache_saved_cost,omitempty"`      // USD, round2
 	WindowAverages          []AntigravityWindowAverage `json:"window_averages"`
+	ModelUsage              []AntigravityModelUsage    `json:"model_usage,omitempty"`
+	ModelUsage24h           []AntigravityModelUsage    `json:"model_usage_24h,omitempty"`
 }
 
 type AntigravityWindowAverage struct {
@@ -83,6 +96,8 @@ type AntigravityAccountHistory struct {
 	RecentFailureCount  int                       `json:"recent_failure_count"`
 	RecentSuccessRate   *float64                  `json:"recent_success_rate"` // 0..100
 	RecentBars          []AntigravityRecentBar    `json:"recent_bars,omitempty"`
+	ModelUsage          []AntigravityModelUsage   `json:"model_usage,omitempty"`
+	ModelUsage24h       []AntigravityModelUsage   `json:"model_usage_24h,omitempty"`
 }
 
 type AntigravityRecentBucket struct {
@@ -339,9 +354,11 @@ type antigravityPoolTUIView struct {
 }
 
 type antigravitySummaryTUIView struct {
-	ActiveAccounts          int      `json:"active_accounts"`
-	WeightedCacheHitRate    *float64 `json:"weighted_cache_hit_rate,omitempty"`
-	WeightedCacheHitRate24h *float64 `json:"weighted_cache_hit_rate_24h,omitempty"`
+	ActiveAccounts          int                     `json:"active_accounts"`
+	WeightedCacheHitRate    *float64                `json:"weighted_cache_hit_rate,omitempty"`
+	WeightedCacheHitRate24h *float64                `json:"weighted_cache_hit_rate_24h,omitempty"`
+	ModelUsage              []AntigravityModelUsage `json:"model_usage,omitempty"`
+	ModelUsage24h           []AntigravityModelUsage `json:"model_usage_24h,omitempty"`
 }
 
 type antigravityAccountTUI struct {
@@ -366,6 +383,44 @@ type aiStudioPoolTUIView struct {
 	Models        []AIStudioModelSummary `json:"models"`
 }
 
+func stripAntigravityAccountModelUsage(ag AntigravityPool) AntigravityPool {
+	if len(ag.Accounts) == 0 {
+		return ag
+	}
+	hasAny := false
+	for i := range ag.Accounts {
+		if len(ag.Accounts[i].History.ModelUsage) > 0 || len(ag.Accounts[i].History.ModelUsage24h) > 0 {
+			hasAny = true
+			break
+		}
+	}
+	if !hasAny {
+		return ag
+	}
+	cloned := ag
+	cloned.Accounts = make([]AntigravityAccount, len(ag.Accounts))
+	for i, acc := range ag.Accounts {
+		acc.History.ModelUsage = nil
+		acc.History.ModelUsage24h = nil
+		cloned.Accounts[i] = acc
+	}
+	return cloned
+}
+
+func compactModelUsageForTUI(src []AntigravityModelUsage) []AntigravityModelUsage {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]AntigravityModelUsage, len(src))
+	for i, item := range src {
+		item.SuccessCalls = 0
+		item.FailureCalls = 0
+		item.CacheHitRate = cloneFloatPtr(item.CacheHitRate)
+		out[i] = item
+	}
+	return out
+}
+
 func buildSnapshotSummaryView(snap Snapshot) snapshotSummaryView {
 	hourly := snap.AIStudio.HourlyBuckets
 	if hourly == nil {
@@ -378,7 +433,7 @@ func buildSnapshotSummaryView(snap Snapshot) snapshotSummaryView {
 	return snapshotSummaryView{
 		GeneratedAtMs:          snap.GeneratedAtMs,
 		RefreshIntervalSeconds: snap.RefreshIntervalSeconds,
-		Antigravity:            snap.Antigravity,
+		Antigravity:            stripAntigravityAccountModelUsage(snap.Antigravity),
 		AIStudio: aiStudioPoolSummaryView{
 			Online:        snap.AIStudio.Online,
 			Status:        snap.AIStudio.Status,
@@ -407,7 +462,7 @@ func buildSnapshotCompactView(snap Snapshot) snapshotCompactView {
 	return snapshotCompactView{
 		GeneratedAtMs:          snap.GeneratedAtMs,
 		RefreshIntervalSeconds: snap.RefreshIntervalSeconds,
-		Antigravity:            snap.Antigravity,
+		Antigravity:            stripAntigravityAccountModelUsage(snap.Antigravity),
 		AIStudio: aiStudioPoolCompactView{
 			Online:        snap.AIStudio.Online,
 			Status:        snap.AIStudio.Status,
@@ -464,6 +519,8 @@ func buildSnapshotTUIView(snap Snapshot) snapshotTUIView {
 				ActiveAccounts:          snap.Antigravity.Summary.ActiveAccounts,
 				WeightedCacheHitRate:    snap.Antigravity.Summary.WeightedCacheHitRate,
 				WeightedCacheHitRate24h: snap.Antigravity.Summary.WeightedCacheHitRate24h,
+				ModelUsage:              compactModelUsageForTUI(snap.Antigravity.Summary.ModelUsage),
+				ModelUsage24h:           compactModelUsageForTUI(snap.Antigravity.Summary.ModelUsage24h),
 			},
 			Accounts: accounts,
 		},

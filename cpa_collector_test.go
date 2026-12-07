@@ -1700,5 +1700,432 @@ func TestSanitizeHistoryPointsAndTransientResetGlitches(t *testing.T) {
 	})
 }
 
+func TestAntigravityModelUsageAggregationWhitelistAndDeterminism(t *testing.T) {
+	t.Run("single-account dedup, whitelist isolation, pricing variants, rounding & deterministic sort", func(t *testing.T) {
+		tmpAuths := t.TempDir()
+		activeFile := "ag-active-1.json"
+		disabledFile := "ag-disabled-2.json"
+		if err := os.WriteFile(filepath.Join(tmpAuths, activeFile), []byte(`{"type":"antigravity","disabled":false,"email":"active-user@example.invalid","project_id":"proj-active-001"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tmpAuths, disabledFile), []byte(`{"type":"antigravity","disabled":true,"email":"active-user@example.invalid","project_id":"proj-disabled-002"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		activeIdx := computeCPAAuthIndex("antigravity", "/root/.cli-proxy-api", activeFile)
+		disabledIdx := computeCPAAuthIndex("antigravity", "/root/.cli-proxy-api", disabledFile)
+
+		var analyticsReqs []cpampAnalyticsReq
+		var mu sync.Mutex
+		var reverseOrder atomic.Bool
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v0/management/auth-files":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"files": []map[string]any{
+						{"name": activeFile, "provider": "antigravity", "auth_index": activeIdx, "disabled": false},
+						{"name": disabledFile, "provider": "antigravity", "auth_index": disabledIdx, "disabled": true},
+					},
+				})
+			case "/v0/management/monitoring/account-history":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []map[string]any{
+						{
+							"row_key":        "ag-row-0",
+							"matched":        true,
+							"total_requests": 420,
+							"success_calls":  415,
+							"failure_calls":  5,
+							"total_tokens":   25_000_000,
+							"total_cost":     40.5,
+						},
+					},
+				})
+			case "/v0/management/monitoring/account-window-usage":
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+			case "/v0/management/model-prices":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"prices": map[string]any{
+						"gemini-4-neon":            map[string]any{"prompt": 3.0, "cacheRead": 0.15},
+						"gemini-3.8-flash-tiered":  map[string]any{"prompt": 0.6, "cacheRead": 0.06},
+						"gemini-4-hydrogen-xhigh":  map[string]any{"prompt": 4.0, "cacheRead": 0.40},
+						"gemini-4-hydrogen":        map[string]any{"prompt": 2.5, "cacheRead": 0.25},
+						"gemini-3.1-flash-image":   map[string]any{"prompt": 0.5, "cache": 0}, // unconfigured cacheRead -> $0 saved
+					},
+				})
+			case "/v0/management/monitoring/analytics":
+				var req cpampAnalyticsReq
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					http.Error(w, "bad req", http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				analyticsReqs = append(analyticsReqs, req)
+				mu.Unlock()
+
+				modelsAll := []map[string]any{
+					// Duplicate casing/whitespace for gemini-4-neon -> must merge cleanly
+					{
+						"model": "  Gemini-4-Neon ", "calls": 100, "success_calls": 98, "failure_calls": 2,
+						"input_tokens": 2_000_000, "cached_tokens": 200_000, "cache_read_tokens": 1_400_000,
+						"total_tokens": 2_500_000, "cost": 4.126,
+					},
+					{
+						"model": "gemini-4-neon", "calls": 50, "success_calls": 49, "failure_calls": 1,
+						"input_tokens": 1_000_000, "cached_tokens": 0, "cache_read_tokens": 800_000,
+						"total_tokens": 1_200_000, "cost": 2.005,
+					},
+					// Independent pricing variants MUST NOT be merged!
+					{
+						"model": "gemini-4-hydrogen-xhigh", "calls": 40, "success_calls": 40, "failure_calls": 0,
+						"input_tokens": 1_000_000, "cached_tokens": 100_000, "cache_read_tokens": 1_200_000, // overflow -> clamp to 100% & 1M saved
+						"total_tokens": 1_500_000, "cost": 6.004,
+					},
+					{
+						"model": "gemini-4-hydrogen", "calls": 40, "success_calls": 39, "failure_calls": 1,
+						"input_tokens": 500_000, "cached_tokens": 0, "cache_read_tokens": 0, // 0% hit rate (non-nil 0)
+						"total_tokens": 900_000, "cost": 1.25,
+					},
+					// Tie on requests=40 AND total_tokens=900_000 -> model ASC puts gemini-3.8-flash-tiered before gemini-4-hydrogen
+					{
+						"model": "gemini-3.8-flash-tiered", "calls": 40, "success_calls": 40, "failure_calls": 0,
+						"input_tokens": 0, "cached_tokens": 0, "cache_read_tokens": 0, // input=0 -> nil CacheHitRate
+						"total_tokens": 900_000, "cost": 0.45,
+					},
+					// Zero requests & zero tokens -> MUST be filtered out
+					{
+						"model": "ghost-zero-model", "calls": 0, "total_tokens": 0, "cost": 0,
+					},
+				}
+				if reverseOrder.Load() {
+					for i, j := 0, len(modelsAll)-1; i < j; i, j = i+1, j-1 {
+						modelsAll[i], modelsAll[j] = modelsAll[j], modelsAll[i]
+					}
+				}
+
+				if req.FromMs == 1 {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"generated_at_ms": req.ToMs,
+						"account_stats": []map[string]any{
+							{
+								"auth_provider_snapshot": "antigravity",
+								"auth_indices":           []string{activeIdx},
+								"account_snapshot":       "active-user@example.invalid",
+								"input_tokens":           4_500_000,
+								"cached_tokens":          300_000,
+								"cache_read_tokens":      3_400_000,
+								"last_seen_ms":           req.ToMs - 1000,
+								"models":                 modelsAll,
+							},
+							// Disabled credential sharing the SAME email -> MUST be rejected!
+							{
+								"auth_provider_snapshot": "antigravity",
+								"auth_indices":           []string{disabledIdx},
+								"sources":                []string{disabledFile},
+								"account_snapshot":       "active-user@example.invalid",
+								"input_tokens":           9_000_000,
+								"cache_read_tokens":      9_000_000,
+								"models": []map[string]any{
+									{"model": "disabled-leak-model", "calls": 999, "total_tokens": 9_000_000, "cost": 99.0},
+								},
+							},
+							// Removed historical account -> MUST be rejected!
+							{
+								"auth_provider_snapshot": "antigravity",
+								"auth_indices":           []string{"deadbeef00001111"},
+								"models": []map[string]any{
+									{"model": "removed-leak-model", "calls": 888, "total_tokens": 8_000_000, "cost": 88.0},
+								},
+							},
+							// Non-AG provider sharing the SAME email (no auth_indices/sources) -> MUST be rejected!
+							{
+								"auth_provider_snapshot": "codex",
+								"account_snapshot":       "active-user@example.invalid",
+								"models": []map[string]any{
+									{"model": "codex-leak-model", "calls": 777, "total_tokens": 7_000_000, "cost": 77.0},
+								},
+							},
+						},
+					})
+					return
+				}
+				// 24h response
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"generated_at_ms": req.ToMs,
+					"account_stats": []map[string]any{
+						{
+							"auth_provider_snapshot": "antigravity",
+							"auth_indices":           []string{activeIdx},
+							"input_tokens":           500_000,
+							"cache_read_tokens":      450_000,
+							"last_seen_ms":           req.ToMs - 500,
+							"models": []map[string]any{
+								{
+									"model": "gemini-4-neon", "calls": 25, "success_calls": 25, "failure_calls": 0,
+									"input_tokens": 500_000, "cache_read_tokens": 450_000,
+									"total_tokens": 650_000, "cost": 1.116,
+								},
+							},
+						},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+		c1 := NewCPACollector(CPAConfig{
+			AuthsDir:         tmpAuths,
+			ContainerAuthDir: "/root/.cli-proxy-api",
+			CPAMPBaseURL:     srv.URL,
+			AdminKeyEnv:      "test-admin-key",
+		})
+		c1.nowFn = func() time.Time { return now }
+
+		pool1 := c1.Collect(context.Background())
+
+		// Verify upstream request filter strictly sent providers=["antigravity"] and ONLY activeIdx
+		mu.Lock()
+		reqsCopy := append([]cpampAnalyticsReq(nil), analyticsReqs...)
+		mu.Unlock()
+		if len(reqsCopy) != 2 {
+			t.Fatalf("analytics request count = %d, want 2 (zero extra requests)", len(reqsCopy))
+		}
+		for _, r := range reqsCopy {
+			if len(r.Filters.Providers) != 1 || r.Filters.Providers[0] != "antigravity" {
+				t.Fatalf("filters.providers = %v, want [antigravity]", r.Filters.Providers)
+			}
+			if len(r.Filters.AuthIndices) != 1 || r.Filters.AuthIndices[0] != activeIdx {
+				t.Fatalf("filters.auth_indices = %v, want [%s]", r.Filters.AuthIndices, activeIdx)
+			}
+		}
+
+		// Verify single-account dedup rule: Summary has ModelUsage*, Accounts[0].History.ModelUsage* MUST be nil
+		if len(pool1.Accounts) != 1 {
+			t.Fatalf("active accounts = %d, want 1", len(pool1.Accounts))
+		}
+		if pool1.Accounts[0].History.ModelUsage != nil || pool1.Accounts[0].History.ModelUsage24h != nil {
+			t.Fatalf("single-account dedup violated: account history must have nil ModelUsage*, got all=%+v 24h=%+v",
+				pool1.Accounts[0].History.ModelUsage, pool1.Accounts[0].History.ModelUsage24h)
+		}
+
+		gotAll := pool1.Summary.ModelUsage
+		if len(gotAll) != 4 {
+			t.Fatalf("len(Summary.ModelUsage) = %d, want 4: %+v", len(gotAll), gotAll)
+		}
+
+		// Exact deterministic order:
+		// 0: gemini-4-neon (req=150, tok=3_700_000)
+		// 1: gemini-4-hydrogen-xhigh (req=40, tok=1_500_000)
+		// 2: gemini-3.8-flash-tiered (req=40, tok=900_000, model ASC < gemini-4-hydrogen)
+		// 3: gemini-4-hydrogen (req=40, tok=900_000)
+		wantOrder := []string{"gemini-4-neon", "gemini-4-hydrogen-xhigh", "gemini-3.8-flash-tiered", "gemini-4-hydrogen"}
+		for i, wantM := range wantOrder {
+			if gotAll[i].Model != wantM {
+				t.Fatalf("Summary.ModelUsage[%d].Model = %q, want %q (all=%+v)", i, gotAll[i].Model, wantM, gotAll)
+			}
+		}
+
+		// Check merged gemini-4-neon stats:
+		// requests=150, succ=147, fail=3, tok=3_700_000, cost=round2(6.131)=6.13
+		// input=3_000_000, cached=2_400_000 -> hit=80.0%, saved=round2(2.4*(3.0-0.15))=6.84
+		m0 := gotAll[0]
+		if m0.Requests != 150 || m0.SuccessCalls != 147 || m0.FailureCalls != 3 || m0.TotalTokens != 3_700_000 || m0.Cost != 6.13 {
+			t.Fatalf("merged gemini-4-neon mismatch: %+v", m0)
+		}
+		if m0.CacheHitRate == nil || *m0.CacheHitRate != 80.0 || m0.CacheSavedCost != 6.84 {
+			t.Fatalf("merged gemini-4-neon cache mismatch: rate=%v saved=%v, want 80.0 / 6.84", m0.CacheHitRate, m0.CacheSavedCost)
+		}
+
+		// Check overflow clamp on gemini-4-hydrogen-xhigh: hit=100.0%, saved=round2(1.0*(4.0-0.4))=3.60, cost=6.0
+		m1 := gotAll[1]
+		if m1.CacheHitRate == nil || *m1.CacheHitRate != 100.0 || m1.CacheSavedCost != 3.60 || m1.Cost != 6.0 {
+			t.Fatalf("clamped gemini-4-hydrogen-xhigh mismatch: %+v", m1)
+		}
+
+		// Check input==0 on gemini-3.8-flash-tiered -> CacheHitRate nil
+		m2 := gotAll[2]
+		if m2.CacheHitRate != nil || m2.CacheSavedCost != 0 {
+			t.Fatalf("gemini-3.8-flash-tiered expected nil CacheHitRate and 0 saved, got %+v", m2)
+		}
+
+		// Check input>0, cached==0 on gemini-4-hydrogen -> CacheHitRate non-nil 0.0
+		m3 := gotAll[3]
+		if m3.CacheHitRate == nil || *m3.CacheHitRate != 0.0 || m3.CacheSavedCost != 0 {
+			t.Fatalf("gemini-4-hydrogen expected 0.0 CacheHitRate, got %+v", m3)
+		}
+
+		// Check 24h model usage
+		if len(pool1.Summary.ModelUsage24h) != 1 || pool1.Summary.ModelUsage24h[0].Model != "gemini-4-neon" || pool1.Summary.ModelUsage24h[0].Cost != 1.12 {
+			t.Fatalf("unexpected Summary.ModelUsage24h: %+v", pool1.Summary.ModelUsage24h)
+		}
+		if pool1.Summary.ModelUsage24h[0].CacheHitRate == nil || *pool1.Summary.ModelUsage24h[0].CacheHitRate != 90.0 || pool1.Summary.ModelUsage24h[0].CacheSavedCost != 1.28 {
+			t.Fatalf("unexpected 24h cache metrics: %+v", pool1.Summary.ModelUsage24h[0])
+		}
+
+		// Verify zero leakage of leaked models, sensitive tokens, or last_seen_ms
+		rawDTO, _ := json.Marshal(pool1)
+		for _, forbidden := range []string{
+			"disabled-leak-model", "removed-leak-model", "codex-leak-model", "ghost-zero-model",
+			"active-user@example.invalid", activeFile, disabledFile, activeIdx, disabledIdx, "proj-active-001", "last_seen_ms",
+		} {
+			if bytes.Contains(rawDTO, []byte(forbidden)) {
+				t.Fatalf("DTO leaked forbidden token %q: %s", forbidden, string(rawDTO))
+			}
+		}
+
+		// Determinism & semantic ETag stability when upstream returns models in reversed order
+		reverseOrder.Store(true)
+		c2 := NewCPACollector(CPAConfig{
+			AuthsDir:         tmpAuths,
+			ContainerAuthDir: "/root/.cli-proxy-api",
+			CPAMPBaseURL:     srv.URL,
+			AdminKeyEnv:      "test-admin-key",
+		})
+		c2.nowFn = func() time.Time { return now.Add(30 * time.Second) }
+		pool2 := c2.Collect(context.Background())
+
+		st1, st2 := &BoardState{}, &BoardState{}
+		st1.Set(Snapshot{GeneratedAtMs: now.UnixMilli(), RefreshIntervalSeconds: 15, Antigravity: pool1})
+		st2.Set(Snapshot{GeneratedAtMs: now.Add(30 * time.Second).UnixMilli(), RefreshIntervalSeconds: 15, Antigravity: pool2})
+		for _, view := range []string{snapshotViewFull, snapshotViewSummary, snapshotViewCompact, snapshotViewTUI} {
+			v1, _ := st1.GetView(view)
+			v2, _ := st2.GetView(view)
+			if v1.etag != v2.etag {
+				t.Fatalf("view=%s semantic ETag drifted on reversed upstream model order: %q != %q", view, v1.etag, v2.etag)
+			}
+		}
+	})
+
+	t.Run("multi-account populates independent per-account History.ModelUsage* and weighted Summary.ModelUsage*", func(t *testing.T) {
+		tmpAuths := t.TempDir()
+		fileA := "ag-multi-a.json"
+		fileB := "ag-multi-b.json"
+		if err := os.WriteFile(filepath.Join(tmpAuths, fileA), []byte(`{"type":"antigravity","disabled":false,"email":"a@example.invalid"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tmpAuths, fileB), []byte(`{"type":"antigravity","disabled":false,"email":"b@example.invalid"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		idxA := computeCPAAuthIndex("antigravity", "/root/.cli-proxy-api", fileA)
+		idxB := computeCPAAuthIndex("antigravity", "/root/.cli-proxy-api", fileB)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v0/management/auth-files":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"files": []map[string]any{
+						{"name": fileA, "provider": "antigravity", "auth_index": idxA, "disabled": false},
+						{"name": fileB, "provider": "antigravity", "auth_index": idxB, "disabled": false},
+					},
+				})
+			case "/v0/management/monitoring/account-history":
+				var req cpampHistoryReq
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				items := make([]map[string]any, 0, len(req.Accounts))
+				for _, a := range req.Accounts {
+					items = append(items, map[string]any{
+						"row_key": a.RowKey, "matched": true,
+						"total_requests": 100, "success_calls": 100, "total_tokens": 5_000_000, "total_cost": 10.0,
+					})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+			case "/v0/management/monitoring/account-window-usage":
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+			case "/v0/management/model-prices":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"prices": map[string]any{
+						"gemini-4-neon": map[string]any{"prompt": 3.0, "cacheRead": 0.15},
+					},
+				})
+			case "/v0/management/monitoring/analytics":
+				var req cpampAnalyticsReq
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				if req.FromMs == 1 {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"account_stats": []map[string]any{
+							{
+								"auth_provider_snapshot": "antigravity",
+								"auth_indices":           []string{idxA},
+								"models": []map[string]any{
+									{"model": "gemini-4-neon", "calls": 60, "success_calls": 59, "failure_calls": 1, "input_tokens": 10_000_000, "cache_read_tokens": 8_000_000, "total_tokens": 12_000_000, "cost": 10.0},
+								},
+							},
+							{
+								"auth_provider_snapshot": "antigravity",
+								"auth_indices":           []string{idxB},
+								"models": []map[string]any{
+									{"model": "gemini-4-neon", "calls": 40, "success_calls": 40, "failure_calls": 0, "input_tokens": 2_000_000, "cache_read_tokens": 1_000_000, "total_tokens": 3_000_000, "cost": 5.0},
+									{"model": "claude-sonnet-4-6", "calls": 20, "success_calls": 20, "total_tokens": 1_000_000, "cost": 4.0},
+								},
+							},
+						},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"account_stats": []map[string]any{
+						{
+							"auth_provider_snapshot": "antigravity",
+							"auth_indices":           []string{idxA},
+							"models": []map[string]any{
+								{"model": "gemini-4-neon", "calls": 10, "success_calls": 10, "input_tokens": 1_000_000, "cache_read_tokens": 900_000, "total_tokens": 1_200_000, "cost": 1.5},
+							},
+						},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := NewCPACollector(CPAConfig{
+			AuthsDir:         tmpAuths,
+			ContainerAuthDir: "/root/.cli-proxy-api",
+			CPAMPBaseURL:     srv.URL,
+			AdminKeyEnv:      "test-admin-key",
+		})
+		pool := c.Collect(context.Background())
+
+		if len(pool.Accounts) != 2 {
+			t.Fatalf("accounts = %d, want 2", len(pool.Accounts))
+		}
+		// Pool Summary.ModelUsage merges both accounts with weighted hit rate: 9M / 12M = 75.0%, saved = 9M * 2.85 / 1M = 25.65
+		if len(pool.Summary.ModelUsage) != 2 {
+			t.Fatalf("Summary.ModelUsage len = %d, want 2", len(pool.Summary.ModelUsage))
+		}
+		neon := pool.Summary.ModelUsage[0]
+		if neon.Model != "gemini-4-neon" || neon.Requests != 100 || neon.SuccessCalls != 99 || neon.FailureCalls != 1 || neon.TotalTokens != 15_000_000 || neon.Cost != 15.0 {
+			t.Fatalf("merged pool gemini-4-neon mismatch: %+v", neon)
+		}
+		if neon.CacheHitRate == nil || *neon.CacheHitRate != 75.0 || neon.CacheSavedCost != 25.65 {
+			t.Fatalf("merged pool gemini-4-neon weighted cache mismatch: %+v", neon)
+		}
+
+		// Both accounts must carry their independent History.ModelUsage in full snapshot
+		foundA, foundB := false, false
+		for _, acc := range pool.Accounts {
+			if len(acc.History.ModelUsage) == 1 && acc.History.ModelUsage[0].Requests == 60 {
+				foundA = true
+				if len(acc.History.ModelUsage24h) != 1 || acc.History.ModelUsage24h[0].Requests != 10 {
+					t.Fatalf("account A 24h model usage mismatch: %+v", acc.History.ModelUsage24h)
+				}
+			}
+			if len(acc.History.ModelUsage) == 2 && acc.History.ModelUsage[0].Requests == 40 {
+				foundB = true
+				if acc.History.ModelUsage24h != nil {
+					t.Fatalf("account B expected nil 24h model usage, got %+v", acc.History.ModelUsage24h)
+				}
+			}
+		}
+		if !foundA || !foundB {
+			t.Fatalf("expected independent per-account ModelUsage for both accounts, foundA=%v foundB=%v accs=%+v", foundA, foundB, pool.Accounts)
+		}
+	})
+}
+
 
 

@@ -1445,6 +1445,239 @@ button, select, input, a {
 }
 
 /* =========================================================
+   Antigravity — Model Usage Distribution Card (.ag-model-card)
+   ========================================================= */
+.ag-model-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  box-shadow: var(--card-shadow), var(--card-highlight);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  margin-bottom: 14px;
+}
+.ag-single-shell .ag-model-card {
+  margin-bottom: 0;
+}
+.ag-model-subpanel {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+}
+.ag-model-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.ag-model-head-left {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.ag-model-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+.ag-model-summary {
+  font-size: 11.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+.ag-model-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.ag-model-cols-head {
+  display: grid;
+  grid-template-columns: minmax(150px, 1.35fr) minmax(90px, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 0 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-3);
+}
+.ag-model-metrics-head {
+  display: grid;
+  grid-template-columns: 114px 66px 68px 56px;
+  align-items: center;
+  gap: 8px;
+  text-align: right;
+}
+
+.ag-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.ag-model-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 1.35fr) minmax(90px, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--hairline);
+  min-width: 0;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.ag-model-subpanel .ag-model-row {
+  background: var(--surface);
+}
+.ag-model-row:hover {
+  border-color: var(--border-strong);
+}
+
+.ag-model-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.ag-model-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.ag-model-id {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.ag-model-bar-wrap {
+  min-width: 0;
+  width: 100%;
+}
+.ag-model-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.ag-model-metrics {
+  display: grid;
+  grid-template-columns: 114px 66px 68px 56px;
+  align-items: center;
+  gap: 8px;
+  text-align: right;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.ag-model-req {
+  color: var(--text);
+}
+.ag-model-req strong {
+  font-weight: 700;
+}
+.ag-model-share {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.ag-model-tok {
+  color: var(--text-2);
+}
+.ag-model-cost {
+  color: var(--text);
+  font-weight: 600;
+}
+.ag-model-cache {
+  font-weight: 700;
+}
+.ag-model-cache-lbl {
+  display: none;
+  font-weight: 500;
+  color: var(--text-3);
+}
+
+.ag-model-empty {
+  padding: 16px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-3);
+  background: var(--surface-2);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+}
+.ag-model-expand-btn {
+  width: 100%;
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+  color: var(--text-2);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.ag-model-expand-btn:hover {
+  background: var(--surface-2);
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+/* Compact 2-line layout inside multi-account .ag-card subpanels */
+.ag-model-subpanel.is-compact .ag-model-cols-head {
+  display: none;
+}
+.ag-model-subpanel.is-compact .ag-model-row {
+  grid-template-columns: minmax(0, 1fr) 74px;
+  grid-template-rows: auto auto;
+  gap: 5px 8px;
+  padding: 8px 9px;
+}
+.ag-model-subpanel.is-compact .ag-model-main {
+  grid-column: 1;
+  grid-row: 1;
+}
+.ag-model-subpanel.is-compact .ag-model-bar-wrap {
+  grid-column: 2;
+  grid-row: 1;
+}
+.ag-model-subpanel.is-compact .ag-model-metrics {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px 10px;
+  text-align: left;
+  font-size: 11.5px;
+}
+.ag-model-subpanel.is-compact .ag-model-cache-lbl {
+  display: inline;
+}
+
+/* =========================================================
    Lamplighter Dual-Layer Cycle Burn Chart Panel
    ========================================================= */
 .trend-toggle {
@@ -2369,6 +2602,7 @@ a.has-tip {
   background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
 }
 .ag-stat-box.is-tip-open,
+.ag-model-row.is-tip-open,
 .kpi-card.is-tip-open,
 .win-reset-pill.is-tip-open,
 .win-sample-age.is-tip-open,
@@ -2503,6 +2737,19 @@ a.has-tip {
   }
 }
 
+@media (max-width: 820px) {
+  .ag-model-cols-head,
+  .ag-model-row {
+    grid-template-columns: minmax(110px, 1.3fr) minmax(56px, 0.8fr) auto;
+    gap: 8px;
+  }
+  .ag-model-metrics-head,
+  .ag-model-metrics {
+    grid-template-columns: 96px 54px 58px 48px;
+    gap: 6px;
+  }
+}
+
 @media (max-width: 767px) {
   .model-table-desktop { display: none; }
   .model-cards-mobile { display: flex; }
@@ -2592,6 +2839,29 @@ a.has-tip {
   .cpamp-block { height: 11px; border-radius: 3px; }
 
   .ais-trend-card { padding: 11px 10px 10px; }
+  .ag-model-card { padding: 12px 11px; gap: 8px; }
+  .ag-model-cols-head { display: none; }
+  .ag-model-row {
+    grid-template-columns: minmax(0, 1fr) 70px;
+    grid-template-rows: auto auto;
+    gap: 5px 8px;
+    padding: 8px 9px;
+  }
+  .ag-model-main { grid-column: 1; grid-row: 1; }
+  .ag-model-bar-wrap { grid-column: 2; grid-row: 1; }
+  .ag-model-metrics {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 3px 10px;
+    text-align: left;
+    font-size: 11.5px;
+  }
+  .ag-model-cache-lbl { display: inline; }
+  .ag-model-head-right { margin-left: 0; }
   .matrix-toolbar { padding: 9px 12px; gap: 7px 10px; }
   .matrix-filters { gap: 5px; }
   .filter-pill { height: 26px; padding: 0 9px; font-size: 11.5px; gap: 4px; }

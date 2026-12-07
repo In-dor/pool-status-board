@@ -507,13 +507,19 @@ type cpampAccountStatItem struct {
 }
 
 type cpampAccountModelStat struct {
-	Model               string `json:"model"`
-	InputTokens         int64  `json:"input_tokens"`
-	CachedTokens        int64  `json:"cached_tokens"`
-	CacheReadTokens     int64  `json:"cache_read_tokens"`
-	CacheCreationTokens int64  `json:"cache_creation_tokens"`
-	CacheHitTokens      int64  `json:"cache_hit_tokens"`
-	CacheHitInputTokens int64  `json:"cache_hit_input_tokens"`
+	Model               string  `json:"model"`
+	Calls               int64   `json:"calls"`
+	Requests            int64   `json:"requests"`
+	SuccessCalls        int64   `json:"success_calls"`
+	FailureCalls        int64   `json:"failure_calls"`
+	InputTokens         int64   `json:"input_tokens"`
+	CachedTokens        int64   `json:"cached_tokens"`
+	CacheReadTokens     int64   `json:"cache_read_tokens"`
+	CacheCreationTokens int64   `json:"cache_creation_tokens"`
+	CacheHitTokens      int64   `json:"cache_hit_tokens"`
+	CacheHitInputTokens int64   `json:"cache_hit_input_tokens"`
+	TotalTokens         int64   `json:"total_tokens"`
+	Cost                float64 `json:"cost"`
 }
 
 type cpampModelPricesResp struct {
@@ -544,14 +550,18 @@ type cachedAccountCacheStats struct {
 	CachedTokens24h   int64
 	CacheHitRate24h   *float64
 	CacheSavedCost24h float64
+	ModelUsage        []AntigravityModelUsage
+	ModelUsage24h     []AntigravityModelUsage
 }
 
 type cachedCPAMPAnalytics struct {
-	accountsSig    string
-	maxLatestReqMs int64
-	totalRequests  int64
-	fetchedAt      time.Time
-	byAccountKey   map[string]cachedAccountCacheStats
+	accountsSig      string
+	maxLatestReqMs   int64
+	totalRequests    int64
+	fetchedAt        time.Time
+	byAccountKey     map[string]cachedAccountCacheStats
+	poolModelUsage   []AntigravityModelUsage
+	poolModelUsage24 []AntigravityModelUsage
 }
 
 func (c *CPACollector) Collect(ctx context.Context) AntigravityPool {
@@ -677,6 +687,7 @@ func (c *CPACollector) Collect(ctx context.Context) AntigravityPool {
 
 	// 5. Query CPAMP account-history & account-window-usage BEFORE refreshing history store
 	// so post-sample delta / estimated_remaining_percent can be surfaced on history series.
+	var poolModelUsage, poolModelUsage24h []AntigravityModelUsage
 	if adminKey != "" && pool.CPAMPStatus == "ok" && len(filtered) > 0 {
 		if statusCode, hErr := c.enrichHistory(ctx, adminKey, filtered); hErr != nil {
 			if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
@@ -692,7 +703,7 @@ func (c *CPACollector) Collect(ctx context.Context) AntigravityPool {
 			if statusCode, wErr := c.enrichWindowUsage(ctx, adminKey, filtered, nowMs); wErr != nil {
 				log.Printf("[cpa] account-window-usage warning (status=%d)", statusCode)
 			}
-			c.enrichCacheAnalytics(ctx, adminKey, filtered, now)
+			poolModelUsage, poolModelUsage24h = c.enrichCacheAnalytics(ctx, adminKey, filtered, now)
 		}
 	}
 
@@ -852,6 +863,8 @@ func (c *CPACollector) Collect(ctx context.Context) AntigravityPool {
 		pool.Summary.WeightedCacheHitRate24h = floatPtr(round2(clampPercent(float64(clamped) / float64(sumInputTok24h) * 100.0)))
 	}
 	pool.Summary.TotalCacheSavedCost = round2(totalCacheSavedCost)
+	pool.Summary.ModelUsage = poolModelUsage
+	pool.Summary.ModelUsage24h = poolModelUsage24h
 
 	windowOrder := []string{"claude_5h", "claude_weekly", "gemini_5h", "gemini_weekly", "argon_weekly"}
 	for _, wk := range windowOrder {
@@ -2899,11 +2912,35 @@ func (c *CPACollector) fetchCPAMPAnalytics(ctx context.Context, adminKey string,
 	return &resp, code, nil
 }
 
+func cloneModelUsageSlice(src []AntigravityModelUsage) []AntigravityModelUsage {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]AntigravityModelUsage, len(src))
+	for i, item := range src {
+		item.CacheHitRate = cloneFloatPtr(item.CacheHitRate)
+		out[i] = item
+	}
+	return out
+}
+
+type modelUsageAgg struct {
+	requests     int64
+	successCalls int64
+	failureCalls int64
+	totalTokens  int64
+	cost         float64
+	inputTokens  int64
+	cachedTokens int64
+	savedCost    float64
+}
+
 type accountCacheAgg struct {
 	inputTokens  int64
 	cachedTokens int64
 	savedCost    float64
 	lastSeenMs   int64
+	models       map[string]*modelUsageAgg
 }
 
 func buildAnalyticsAccountMatcher(accounts []*internalCPAAccount) func(cpampAccountStatItem) *internalCPAAccount {
@@ -2947,8 +2984,13 @@ func buildAnalyticsAccountMatcher(accounts []*internalCPAAccount) func(cpampAcco
 	}
 
 	return func(item cpampAccountStatItem) *internalCPAAccount {
+		if prov := strings.ToLower(strings.TrimSpace(item.AuthProviderSnapshot)); prov != "" && prov != "antigravity" {
+			return nil
+		}
+		hasExplicitID := false
 		for _, rawIdx := range item.AuthIndices {
 			if idx := parseRawStringOrInt(rawIdx); idx != "" {
+				hasExplicitID = true
 				if acc, ok := byAuthIdx[idx]; ok {
 					return acc
 				}
@@ -2956,6 +2998,7 @@ func buildAnalyticsAccountMatcher(accounts []*internalCPAAccount) func(cpampAcco
 		}
 		for _, rawSrc := range item.Sources {
 			if src := normalizeCPAMPSourceKey(rawSrc); src != "" {
+				hasExplicitID = true
 				if acc, ok := bySource[src]; ok {
 					return acc
 				}
@@ -2965,6 +3008,10 @@ func buildAnalyticsAccountMatcher(accounts []*internalCPAAccount) func(cpampAcco
 					}
 				}
 			}
+		}
+		// Never fall back to email/label when explicit credential identifiers were present and did not match an active account.
+		if hasExplicitID {
+			return nil
 		}
 		if snap := strings.ToLower(strings.TrimSpace(item.AccountSnapshot)); snap != "" {
 			if acc, ok := bySnap[snap]; ok {
@@ -2980,9 +3027,83 @@ func buildAnalyticsAccountMatcher(accounts []*internalCPAAccount) func(cpampAcco
 	}
 }
 
-func aggregateAccountCacheStats(items []cpampAccountStatItem, accounts []*internalCPAAccount, prices map[string]modelPriceEntry) (map[string]accountCacheAgg, int64) {
+func accumulateModelUsage(dst map[string]*modelUsageAgg, model string, reqs, succ, fail, totalTok, inputTok, effCached int64, cost, savedCost float64) {
+	agg := dst[model]
+	if agg == nil {
+		agg = &modelUsageAgg{}
+		dst[model] = agg
+	}
+	agg.requests += reqs
+	agg.successCalls += succ
+	agg.failureCalls += fail
+	agg.totalTokens += totalTok
+	agg.cost += cost
+	agg.inputTokens += inputTok
+	agg.cachedTokens += effCached
+	agg.savedCost += savedCost
+}
+
+func finalizeModelUsageList(byModel map[string]*modelUsageAgg) []AntigravityModelUsage {
+	if len(byModel) == 0 {
+		return nil
+	}
+	out := make([]AntigravityModelUsage, 0, len(byModel))
+	for model, agg := range byModel {
+		if agg == nil {
+			continue
+		}
+		if agg.requests <= 0 && agg.totalTokens <= 0 {
+			continue
+		}
+		var hitRate *float64
+		if agg.inputTokens > 0 {
+			cached := agg.cachedTokens
+			if cached < 0 {
+				cached = 0
+			}
+			if cached > agg.inputTokens {
+				cached = agg.inputTokens
+			}
+			hitRate = floatPtr(round2(clampPercent(float64(cached) * 100.0 / float64(agg.inputTokens))))
+		}
+		cost := 0.0
+		if agg.cost > 0 && !math.IsNaN(agg.cost) && !math.IsInf(agg.cost, 0) {
+			cost = round2(agg.cost)
+		}
+		saved := 0.0
+		if agg.savedCost > 0 && !math.IsNaN(agg.savedCost) && !math.IsInf(agg.savedCost, 0) {
+			saved = round2(agg.savedCost)
+		}
+		out = append(out, AntigravityModelUsage{
+			Model:          model,
+			Requests:       agg.requests,
+			SuccessCalls:   agg.successCalls,
+			FailureCalls:   agg.failureCalls,
+			TotalTokens:    agg.totalTokens,
+			Cost:           cost,
+			CacheHitRate:   hitRate,
+			CacheSavedCost: saved,
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Requests != out[j].Requests {
+			return out[i].Requests > out[j].Requests
+		}
+		if out[i].TotalTokens != out[j].TotalTokens {
+			return out[i].TotalTokens > out[j].TotalTokens
+		}
+		return out[i].Model < out[j].Model
+	})
+	return out
+}
+
+func aggregateAccountCacheStats(items []cpampAccountStatItem, accounts []*internalCPAAccount, prices map[string]modelPriceEntry) (map[string]accountCacheAgg, map[string]*modelUsageAgg, int64) {
 	matcher := buildAnalyticsAccountMatcher(accounts)
 	out := make(map[string]accountCacheAgg, len(accounts))
+	poolModels := map[string]*modelUsageAgg{}
 	var maxSeen int64
 
 	for _, item := range items {
@@ -2991,6 +3112,10 @@ func aggregateAccountCacheStats(items []cpampAccountStatItem, accounts []*intern
 			continue
 		}
 		key := accountCacheKey(acc)
+		cur := out[key]
+		if cur.models == nil {
+			cur.models = map[string]*modelUsageAgg{}
+		}
 
 		itemIn := item.InputTokens
 		if itemIn < 0 {
@@ -3007,19 +3132,59 @@ func aggregateAccountCacheStats(items []cpampAccountStatItem, accounts []*intern
 		var modelsIn, modelsCached int64
 		var itemSaved float64
 		for _, m := range item.Models {
-			if m.InputTokens > 0 {
-				modelsIn += m.InputTokens
+			mIn := m.InputTokens
+			if mIn < 0 {
+				mIn = 0
 			}
+			modelsIn += mIn
+
 			mCached := extractModelCacheReadTokens(m)
-			if m.InputTokens > 0 && mCached > m.InputTokens {
-				mCached = m.InputTokens
+			mEffCached := mCached
+			if mIn > 0 && mEffCached > mIn {
+				mEffCached = mIn
 			}
-			modelsCached += mCached
-			if mCached > 0 && len(prices) > 0 {
+			modelsCached += mEffCached
+
+			var mSaved float64
+			if mEffCached > 0 && len(prices) > 0 {
 				if pe, ok := lookupModelPrice(prices, m.Model); ok && pe.prompt > pe.cacheRead {
-					itemSaved += float64(mCached) * (pe.prompt - pe.cacheRead) / 1_000_000.0
+					mSaved = float64(mEffCached) * (pe.prompt - pe.cacheRead) / 1_000_000.0
+					itemSaved += mSaved
 				}
 			}
+
+			normModel := strings.ToLower(strings.TrimSpace(m.Model))
+			if normModel == "" {
+				continue
+			}
+			mReqs := m.Calls
+			if mReqs < 0 {
+				mReqs = 0
+			}
+			mSucc := m.SuccessCalls
+			if mSucc < 0 {
+				mSucc = 0
+			}
+			mFail := m.FailureCalls
+			if mFail < 0 {
+				mFail = 0
+			}
+			if mReqs == 0 && m.Requests > 0 {
+				mReqs = m.Requests
+			}
+			if mReqs == 0 && (mSucc > 0 || mFail > 0) {
+				mReqs = mSucc + mFail
+			}
+			mTotalTok := m.TotalTokens
+			if mTotalTok < 0 {
+				mTotalTok = 0
+			}
+			mCost := m.Cost
+			if math.IsNaN(mCost) || math.IsInf(mCost, 0) || mCost < 0 {
+				mCost = 0
+			}
+			accumulateModelUsage(cur.models, normModel, mReqs, mSucc, mFail, mTotalTok, mIn, mEffCached, mCost, mSaved)
+			accumulateModelUsage(poolModels, normModel, mReqs, mSucc, mFail, mTotalTok, mIn, mEffCached, mCost, mSaved)
 		}
 
 		if itemIn == 0 && modelsIn > 0 {
@@ -3029,7 +3194,6 @@ func aggregateAccountCacheStats(items []cpampAccountStatItem, accounts []*intern
 			itemCached = modelsCached
 		}
 
-		cur := out[key]
 		cur.inputTokens += itemIn
 		cur.cachedTokens += itemCached
 		cur.savedCost += itemSaved
@@ -3041,7 +3205,7 @@ func aggregateAccountCacheStats(items []cpampAccountStatItem, accounts []*intern
 		}
 		out[key] = cur
 	}
-	return out, maxSeen
+	return out, poolModels, maxSeen
 }
 
 func finalizeCacheAgg(agg accountCacheAgg) (inputTokens, cachedTokens int64, rate *float64, savedCost float64) {
@@ -3066,6 +3230,7 @@ func applyCachedAccountCacheStats(accounts []*internalCPAAccount, byKey map[stri
 	if len(byKey) == 0 {
 		return
 	}
+	includePerAccountModels := len(accounts) > 1
 	for _, acc := range accounts {
 		st, ok := byKey[accountCacheKey(acc)]
 		if !ok {
@@ -3079,12 +3244,19 @@ func applyCachedAccountCacheStats(accounts []*internalCPAAccount, byKey map[stri
 		acc.history.CachedTokens24h = st.CachedTokens24h
 		acc.history.CacheHitRate24h = cloneFloatPtr(st.CacheHitRate24h)
 		acc.history.CacheSavedCost24h = st.CacheSavedCost24h
+		if includePerAccountModels {
+			acc.history.ModelUsage = cloneModelUsageSlice(st.ModelUsage)
+			acc.history.ModelUsage24h = cloneModelUsageSlice(st.ModelUsage24h)
+		} else {
+			acc.history.ModelUsage = nil
+			acc.history.ModelUsage24h = nil
+		}
 	}
 }
 
-func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string, accounts []*internalCPAAccount, now time.Time) {
+func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string, accounts []*internalCPAAccount, now time.Time) ([]AntigravityModelUsage, []AntigravityModelUsage) {
 	if len(accounts) == 0 || adminKey == "" {
-		return
+		return nil, nil
 	}
 
 	accountsSig := buildAccountsSignature(accounts)
@@ -3125,7 +3297,7 @@ func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string
 
 	if !needRefresh {
 		applyCachedAccountCacheStats(accounts, cached.byAccountKey)
-		return
+		return cloneModelUsageSlice(cached.poolModelUsage), cloneModelUsageSlice(cached.poolModelUsage24)
 	}
 
 	authIndices := make([]string, 0, len(authIdxSet))
@@ -3183,12 +3355,16 @@ func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string
 		log.Printf("[cpa] monitoring/analytics warning (all=%d, 24h=%d)", allCode, win24hCode)
 		if cached != nil && cached.accountsSig == accountsSig {
 			applyCachedAccountCacheStats(accounts, cached.byAccountKey)
+			return cloneModelUsageSlice(cached.poolModelUsage), cloneModelUsageSlice(cached.poolModelUsage24)
 		}
-		return
+		return nil, nil
 	}
 
 	nextByKey := make(map[string]cachedAccountCacheStats, len(accounts))
+	var nextPoolModels, nextPoolModels24 []AntigravityModelUsage
 	if cached != nil && cached.accountsSig == accountsSig {
+		nextPoolModels = cloneModelUsageSlice(cached.poolModelUsage)
+		nextPoolModels24 = cloneModelUsageSlice(cached.poolModelUsage24)
 		for k, v := range cached.byAccountKey {
 			nextByKey[k] = cachedAccountCacheStats{
 				InputTokens:       v.InputTokens,
@@ -3199,16 +3375,19 @@ func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string
 				CachedTokens24h:   v.CachedTokens24h,
 				CacheHitRate24h:   cloneFloatPtr(v.CacheHitRate24h),
 				CacheSavedCost24h: v.CacheSavedCost24h,
+				ModelUsage:        cloneModelUsageSlice(v.ModelUsage),
+				ModelUsage24h:     cloneModelUsageSlice(v.ModelUsage24h),
 			}
 		}
 	}
 
 	maxSeen := currentMaxLatestReqMs
 	if allErr == nil && allResp != nil {
-		allAggs, allMaxSeen := aggregateAccountCacheStats(allResp.AccountStats, accounts, prices)
+		allAggs, allPoolModels, allMaxSeen := aggregateAccountCacheStats(allResp.AccountStats, accounts, prices)
 		if allMaxSeen > maxSeen {
 			maxSeen = allMaxSeen
 		}
+		nextPoolModels = finalizeModelUsageList(allPoolModels)
 		for _, acc := range accounts {
 			k := accountCacheKey(acc)
 			st := nextByKey[k]
@@ -3217,6 +3396,7 @@ func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string
 			st.CachedTokens = cachedTok
 			st.CacheHitRate = rate
 			st.CacheSavedCost = saved
+			st.ModelUsage = finalizeModelUsageList(allAggs[k].models)
 			nextByKey[k] = st
 		}
 	} else if allErr != nil {
@@ -3224,10 +3404,11 @@ func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string
 	}
 
 	if win24hErr == nil && win24hResp != nil {
-		w24Aggs, w24MaxSeen := aggregateAccountCacheStats(win24hResp.AccountStats, accounts, prices)
+		w24Aggs, w24PoolModels, w24MaxSeen := aggregateAccountCacheStats(win24hResp.AccountStats, accounts, prices)
 		if w24MaxSeen > maxSeen {
 			maxSeen = w24MaxSeen
 		}
+		nextPoolModels24 = finalizeModelUsageList(w24PoolModels)
 		for _, acc := range accounts {
 			k := accountCacheKey(acc)
 			st := nextByKey[k]
@@ -3236,6 +3417,7 @@ func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string
 			st.CachedTokens24h = cachedTok
 			st.CacheHitRate24h = rate
 			st.CacheSavedCost24h = saved
+			st.ModelUsage24h = finalizeModelUsageList(w24Aggs[k].models)
 			nextByKey[k] = st
 		}
 	} else if win24hErr != nil {
@@ -3247,23 +3429,28 @@ func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string
 	if allErr == nil && win24hErr == nil {
 		c.analyticsCacheMu.Lock()
 		c.analyticsCache = &cachedCPAMPAnalytics{
-			accountsSig:    accountsSig,
-			maxLatestReqMs: maxSeen,
-			totalRequests:  currentTotalReq,
-			fetchedAt:      now,
-			byAccountKey:   nextByKey,
+			accountsSig:      accountsSig,
+			maxLatestReqMs:   maxSeen,
+			totalRequests:    currentTotalReq,
+			fetchedAt:        now,
+			byAccountKey:     nextByKey,
+			poolModelUsage:   cloneModelUsageSlice(nextPoolModels),
+			poolModelUsage24: cloneModelUsageSlice(nextPoolModels24),
 		}
 		c.analyticsCacheMu.Unlock()
 	} else if cached == nil || cached.accountsSig != accountsSig {
 		// Partial initial fill: store what we got but allow retry after min refresh gap.
 		c.analyticsCacheMu.Lock()
 		c.analyticsCache = &cachedCPAMPAnalytics{
-			accountsSig:    accountsSig,
-			maxLatestReqMs: currentMaxLatestReqMs,
-			totalRequests:  currentTotalReq,
-			fetchedAt:      now.Add(-(analyticsIdleRefreshTTL - analyticsMinRefreshGap)),
-			byAccountKey:   nextByKey,
+			accountsSig:      accountsSig,
+			maxLatestReqMs:   currentMaxLatestReqMs,
+			totalRequests:    currentTotalReq,
+			fetchedAt:        now.Add(-(analyticsIdleRefreshTTL - analyticsMinRefreshGap)),
+			byAccountKey:     nextByKey,
+			poolModelUsage:   cloneModelUsageSlice(nextPoolModels),
+			poolModelUsage24: cloneModelUsageSlice(nextPoolModels24),
 		}
 		c.analyticsCacheMu.Unlock()
 	}
+	return cloneModelUsageSlice(nextPoolModels), cloneModelUsageSlice(nextPoolModels24)
 }
