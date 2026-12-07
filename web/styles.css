@@ -1495,14 +1495,20 @@ button, select, input, a {
 .ag-model-summary {
   font-size: 11.5px;
   color: var(--text-3);
-  white-space: nowrap;
+  white-space: normal;
+  line-height: 1.4;
 }
 .ag-model-head-right {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 7px;
   margin-left: auto;
-  flex-shrink: 0;
+  max-width: 100%;
+}
+.ag-model-seg {
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .ag-model-cols-head {
@@ -1645,6 +1651,24 @@ button, select, input, a {
 }
 
 /* Compact 2-line layout inside multi-account .ag-card subpanels */
+.ag-model-subpanel.is-compact .ag-model-head-right {
+  width: 100%;
+  margin-left: 0;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.ag-model-subpanel.is-compact .ag-model-seg {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+}
+.ag-model-subpanel.is-compact .ag-model-seg button {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 7px;
+  font-size: 11px;
+}
 .ag-model-subpanel.is-compact .ag-model-cols-head {
   display: none;
 }
@@ -2840,6 +2864,7 @@ a.has-tip {
 
   .ais-trend-card { padding: 11px 10px 10px; }
   .ag-model-card { padding: 12px 11px; gap: 8px; }
+  .ag-model-head { gap: 7px 8px; }
   .ag-model-cols-head { display: none; }
   .ag-model-row {
     grid-template-columns: minmax(0, 1fr) 70px;
@@ -2861,7 +2886,24 @@ a.has-tip {
     font-size: 11.5px;
   }
   .ag-model-cache-lbl { display: inline; }
-  .ag-model-head-right { margin-left: 0; }
+  .ag-model-head-right {
+    width: 100%;
+    margin-left: 0;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+  .ag-model-seg {
+    flex: 1 1 220px;
+    min-width: 0;
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .ag-model-seg button {
+    flex: 1 1 0;
+    min-width: 0;
+    padding: 0 5px;
+    font-size: 11px;
+  }
   .matrix-toolbar { padding: 9px 12px; gap: 7px 10px; }
   .matrix-filters { gap: 5px; }
   .filter-pill { height: 26px; padding: 0 9px; font-size: 11.5px; gap: 4px; }
@@ -2874,6 +2916,11 @@ a.has-tip {
   .ag-hero-metrics,
   .ag-stats-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ag-model-seg button {
+    flex: 1 1 auto;
+    padding: 0 4px;
+    font-size: 10.5px;
   }
 }
 

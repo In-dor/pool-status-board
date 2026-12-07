@@ -100,7 +100,7 @@
     aisExpandAllFull: false,
     expandedAisAccounts: new Set(),
     collapsedTrends: loadCollapsedSet(),
-    agModelRangePrefs: new Map(),     // scopeId ('pool' | 'acc-<id>') -> { range: '24h' | 'all', picked: boolean }
+    agModelRangePrefs: new Map(),     // scopeId ('pool' | 'acc-<id>') -> { range: '5h' | '24h' | '7d' | 'all', picked: boolean }
     expandedAgModelLists: new Set(),  // `${scopeId}|${range}` -> expanded beyond Top 5
     expandedAgAccModels: new Set(),   // accId -> expanded per-account model breakdown
     chartPrefs: new Map(),    // accId -> { window, range5h, range7d, selectedGroup, userPickedGroup }
@@ -1671,14 +1671,54 @@
     return parts.join(' · ');
   }
 
-  function renderAGModelUsageCard({ scopeId, title, list24h, listAll, compact = false, collapsibleAccId = '' }) {
-    const arr24 = Array.isArray(list24h) ? list24h : [];
-    const arrAll = Array.isArray(listAll) ? listAll : [];
-    if (arr24.length === 0 && arrAll.length === 0) return '';
+  const AG_MODEL_RANGES = [
+    {
+      key: '5h',
+      label: '本轮 5h',
+      scopeNote: '跟随各窗口当前 5h 重置周期',
+      emptyText: '本轮 5h 重置周期内暂无模型调用',
+    },
+    {
+      key: '24h',
+      label: '近 24h',
+      scopeNote: '滚动近 24 小时',
+      emptyText: '近 24 小时暂无模型调用记录',
+    },
+    {
+      key: '7d',
+      label: '本轮 7d',
+      scopeNote: '跟随各窗口当前 7d 重置周期',
+      emptyText: '本轮 7d 重置周期内暂无模型调用',
+    },
+    {
+      key: 'all',
+      label: '累计',
+      scopeNote: '历史累计',
+      emptyText: '暂无累计模型调用记录',
+    },
+  ];
+  const AG_MODEL_RANGE_MAP = new Map(AG_MODEL_RANGES.map(r => [r.key, r]));
+
+  function renderAGModelUsageCard({ scopeId, title, list5h, list24h, list7d, listAll, compact = false, collapsibleAccId = '' }) {
+    const listsByRange = {
+      '5h': Array.isArray(list5h) ? list5h : [],
+      '24h': Array.isArray(list24h) ? list24h : [],
+      '7d': Array.isArray(list7d) ? list7d : [],
+      'all': Array.isArray(listAll) ? listAll : [],
+    };
+    const hasAny = AG_MODEL_RANGES.some(r => listsByRange[r.key].length > 0);
+    if (!hasAny) return '';
 
     const pref = state.agModelRangePrefs.get(scopeId);
-    const activeRange = (pref && pref.picked) ? pref.range : (arr24.length > 0 ? '24h' : 'all');
-    const items = activeRange === '24h' ? arr24 : arrAll;
+    let activeRange = '';
+    if (pref && pref.picked && AG_MODEL_RANGE_MAP.has(pref.range)) {
+      activeRange = pref.range;
+    } else {
+      const firstNonEmpty = AG_MODEL_RANGES.find(r => listsByRange[r.key].length > 0);
+      activeRange = firstNonEmpty ? firstNonEmpty.key : 'all';
+    }
+    const rangeMeta = AG_MODEL_RANGE_MAP.get(activeRange) || AG_MODEL_RANGES[3];
+    const items = listsByRange[activeRange] || [];
 
     const totalReqs = items.reduce((sum, x) => sum + Number(x.requests || 0), 0);
     const totalTokens = items.reduce((sum, x) => sum + Number(x.total_tokens || 0), 0);
@@ -1691,7 +1731,7 @@
     const hiddenCount = Math.max(0, items.length - TOP_N);
 
     const rowsHtml = visible.length === 0
-      ? `<div class="ag-model-empty">${activeRange === '24h' ? '近 24 小时暂无模型调用记录' : '暂无累计模型调用记录'}</div>`
+      ? `<div class="ag-model-empty">${esc(rangeMeta.emptyText)}</div>`
       : `
         ${compact ? '' : `
           <div class="ag-model-cols-head" aria-hidden="true">
@@ -1719,9 +1759,10 @@
             const hitColor = cacheHitColor(hasHit ? m.cache_hit_rate : null);
             const hitText = hasHit ? fmtPct(m.cache_hit_rate, 1) : '—';
             const tipId = `ag-model-${scopeId}-${activeRange}-${m.model}`;
+            const tipTitle = `${m.model} · ${rangeMeta.label}`;
             const tipBody = buildAGModelUsageTip(m);
             return `
-              <div ${tipElAttrs('ag-model-row', tipId, m.model, tipBody)}>
+              <div ${tipElAttrs('ag-model-row', tipId, tipTitle, tipBody)}>
                 <div class="ag-model-main">
                   <span class="ag-model-dot" style="background:${famStyle.dot}"></span>
                   <span class="ag-model-id mono">${esc(m.model)}</span>
@@ -1749,18 +1790,25 @@
       </button>
     ` : '';
 
+    const summaryText = items.length > 0
+      ? `${fmtInt(items.length)} 个活跃模型 · ${fmtInt(totalReqs)} 次调用 · ${rangeMeta.scopeNote}`
+      : `0 次调用 · ${rangeMeta.scopeNote}`;
+
+    const rangeBtnsHtml = AG_MODEL_RANGES.map(r => `
+      <button type="button" class="${activeRange === r.key ? 'active' : ''}" data-ag-model-range="${esc(scopeId)}" data-val="${esc(r.key)}" aria-pressed="${activeRange === r.key ? 'true' : 'false'}">${esc(r.label)}</button>
+    `).join('');
+
     const wrapCls = compact ? 'ag-model-subpanel is-compact' : 'ag-model-card';
     return `
       <div class="${wrapCls}" data-ag-model-scope="${esc(scopeId)}">
         <div class="ag-model-head">
           <div class="ag-model-head-left">
             <span class="ag-model-title">${esc(title)}</span>
-            <span class="ag-model-summary num">${fmtInt(items.length)} 个活跃模型 · ${fmtInt(totalReqs)} 次调用</span>
+            <span class="ag-model-summary num">${esc(summaryText)}</span>
           </div>
           <div class="ag-model-head-right">
-            <div class="seg seg-sm" role="group" aria-label="模型统计时间范围">
-              <button type="button" class="${activeRange === '24h' ? 'active' : ''}" data-ag-model-range="${esc(scopeId)}" data-val="24h">近 24h</button>
-              <button type="button" class="${activeRange === 'all' ? 'active' : ''}" data-ag-model-range="${esc(scopeId)}" data-val="all">累计</button>
+            <div class="seg seg-sm ag-model-seg" role="group" aria-label="模型统计时间范围">
+              ${rangeBtnsHtml}
             </div>
             ${collapsibleAccId ? `<button type="button" class="lamp-collapse-btn" data-ag-acc-model-toggle="${esc(collapsibleAccId)}">收起 ▴</button>` : ''}
           </div>
@@ -1805,17 +1853,16 @@
       : `<div class="lamp-panel"><div class="lamp-loading">暂无周期燃烧历史采样数据</div></div>`;
 
     const sum = ag.summary || {};
-    const modelList24h = (Array.isArray(sum.model_usage_24h) && sum.model_usage_24h.length > 0)
-      ? sum.model_usage_24h
-      : (Array.isArray(h.model_usage_24h) ? h.model_usage_24h : []);
-    const modelListAll = (Array.isArray(sum.model_usage) && sum.model_usage.length > 0)
-      ? sum.model_usage
-      : (Array.isArray(h.model_usage) ? h.model_usage : []);
+    const pickModelList = (sumList, histList) => (Array.isArray(sumList) && sumList.length > 0)
+      ? sumList
+      : (Array.isArray(histList) ? histList : []);
     const modelCardHtml = renderAGModelUsageCard({
       scopeId: 'pool',
       title: '各模型调用分布',
-      list24h: modelList24h,
-      listAll: modelListAll,
+      list5h: pickModelList(sum.model_usage_5h, h.model_usage_5h),
+      list24h: pickModelList(sum.model_usage_24h, h.model_usage_24h),
+      list7d: pickModelList(sum.model_usage_7d, h.model_usage_7d),
+      listAll: pickModelList(sum.model_usage, h.model_usage),
       compact: false,
     });
 
@@ -1877,8 +1924,10 @@
         </div>
       `;
 
-    const hasAccModels = (Array.isArray(h.model_usage) && h.model_usage.length > 0)
-      || (Array.isArray(h.model_usage_24h) && h.model_usage_24h.length > 0);
+    const hasAccModels = (Array.isArray(h.model_usage_5h) && h.model_usage_5h.length > 0)
+      || (Array.isArray(h.model_usage_24h) && h.model_usage_24h.length > 0)
+      || (Array.isArray(h.model_usage_7d) && h.model_usage_7d.length > 0)
+      || (Array.isArray(h.model_usage) && h.model_usage.length > 0);
     const isAccModelsExpanded = state.expandedAgAccModels.has(acc.id);
     const accModelHtml = hasAccModels ? `
       <div>
@@ -1886,7 +1935,9 @@
           ? renderAGModelUsageCard({
               scopeId: `acc-${acc.id}`,
               title: '本号模型调用',
+              list5h: h.model_usage_5h,
               list24h: h.model_usage_24h,
+              list7d: h.model_usage_7d,
               listAll: h.model_usage,
               compact: true,
               collapsibleAccId: acc.id,
@@ -2006,7 +2057,9 @@
       ? renderAGModelUsageCard({
           scopeId: 'pool',
           title: '各模型调用分布',
+          list5h: ag.summary?.model_usage_5h,
           list24h: ag.summary?.model_usage_24h,
+          list7d: ag.summary?.model_usage_7d,
           listAll: ag.summary?.model_usage,
           compact: false,
         })
@@ -4951,12 +5004,12 @@
       });
     });
 
-    // Antigravity model usage 24h / cumulative range switcher
+    // Antigravity model usage 5h / 24h / 7d / cumulative range switcher
     document.querySelectorAll('[data-ag-model-range]').forEach(btn => {
       btn.addEventListener('click', () => {
         const scopeId = btn.getAttribute('data-ag-model-range');
         const val = btn.getAttribute('data-val');
-        if (!scopeId || (val !== '24h' && val !== 'all')) return;
+        if (!scopeId || !AG_MODEL_RANGE_MAP.has(val)) return;
         const cur = state.agModelRangePrefs.get(scopeId);
         if (cur && cur.picked && cur.range === val) return;
         state.agModelRangePrefs.set(scopeId, { range: val, picked: true });

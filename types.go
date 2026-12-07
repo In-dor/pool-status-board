@@ -47,6 +47,8 @@ type AntigravityPoolSummary struct {
 	WindowAverages          []AntigravityWindowAverage `json:"window_averages"`
 	ModelUsage              []AntigravityModelUsage    `json:"model_usage,omitempty"`
 	ModelUsage24h           []AntigravityModelUsage    `json:"model_usage_24h,omitempty"`
+	ModelUsage5h            []AntigravityModelUsage    `json:"model_usage_5h,omitempty"`
+	ModelUsage7d            []AntigravityModelUsage    `json:"model_usage_7d,omitempty"`
 }
 
 type AntigravityWindowAverage struct {
@@ -98,6 +100,8 @@ type AntigravityAccountHistory struct {
 	RecentBars          []AntigravityRecentBar    `json:"recent_bars,omitempty"`
 	ModelUsage          []AntigravityModelUsage   `json:"model_usage,omitempty"`
 	ModelUsage24h       []AntigravityModelUsage   `json:"model_usage_24h,omitempty"`
+	ModelUsage5h        []AntigravityModelUsage   `json:"model_usage_5h,omitempty"`
+	ModelUsage7d        []AntigravityModelUsage   `json:"model_usage_7d,omitempty"`
 }
 
 type AntigravityRecentBucket struct {
@@ -359,6 +363,8 @@ type antigravitySummaryTUIView struct {
 	WeightedCacheHitRate24h *float64                `json:"weighted_cache_hit_rate_24h,omitempty"`
 	ModelUsage              []AntigravityModelUsage `json:"model_usage,omitempty"`
 	ModelUsage24h           []AntigravityModelUsage `json:"model_usage_24h,omitempty"`
+	ModelUsage5h            []AntigravityModelUsage `json:"model_usage_5h,omitempty"`
+	ModelUsage7d            []AntigravityModelUsage `json:"model_usage_7d,omitempty"`
 }
 
 type antigravityAccountTUI struct {
@@ -389,7 +395,8 @@ func stripAntigravityAccountModelUsage(ag AntigravityPool) AntigravityPool {
 	}
 	hasAny := false
 	for i := range ag.Accounts {
-		if len(ag.Accounts[i].History.ModelUsage) > 0 || len(ag.Accounts[i].History.ModelUsage24h) > 0 {
+		h := &ag.Accounts[i].History
+		if len(h.ModelUsage) > 0 || len(h.ModelUsage24h) > 0 || len(h.ModelUsage5h) > 0 || len(h.ModelUsage7d) > 0 {
 			hasAny = true
 			break
 		}
@@ -402,6 +409,8 @@ func stripAntigravityAccountModelUsage(ag AntigravityPool) AntigravityPool {
 	for i, acc := range ag.Accounts {
 		acc.History.ModelUsage = nil
 		acc.History.ModelUsage24h = nil
+		acc.History.ModelUsage5h = nil
+		acc.History.ModelUsage7d = nil
 		cloned.Accounts[i] = acc
 	}
 	return cloned
@@ -521,6 +530,8 @@ func buildSnapshotTUIView(snap Snapshot) snapshotTUIView {
 				WeightedCacheHitRate24h: snap.Antigravity.Summary.WeightedCacheHitRate24h,
 				ModelUsage:              compactModelUsageForTUI(snap.Antigravity.Summary.ModelUsage),
 				ModelUsage24h:           compactModelUsageForTUI(snap.Antigravity.Summary.ModelUsage24h),
+				ModelUsage5h:            compactModelUsageForTUI(snap.Antigravity.Summary.ModelUsage5h),
+				ModelUsage7d:            compactModelUsageForTUI(snap.Antigravity.Summary.ModelUsage7d),
 			},
 			Accounts: accounts,
 		},

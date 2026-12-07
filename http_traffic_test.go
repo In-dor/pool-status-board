@@ -180,6 +180,40 @@ func makeSyntheticSnapshot(anchorMs, wallTsMs int64, geminiRem float64) Snapshot
 						CacheSavedCost: 3046.21,
 					},
 				},
+				ModelUsage5h: []AntigravityModelUsage{
+					{
+						Model:          "gemini-4-neon",
+						Requests:       45,
+						SuccessCalls:   44,
+						FailureCalls:   1,
+						TotalTokens:    16_000_000,
+						Cost:           8.25,
+						CacheHitRate:   floatPtr(94.1),
+						CacheSavedCost: 112.4,
+					},
+				},
+				ModelUsage7d: []AntigravityModelUsage{
+					{
+						Model:          "gemini-4-neon",
+						Requests:       360,
+						SuccessCalls:   358,
+						FailureCalls:   2,
+						TotalTokens:    140_000_000,
+						Cost:           72.5,
+						CacheHitRate:   floatPtr(92.4),
+						CacheSavedCost: 8900.5,
+					},
+					{
+						Model:          "claude-sonnet-4-6",
+						Requests:       60,
+						SuccessCalls:   59,
+						FailureCalls:   1,
+						TotalTokens:    22_000_000,
+						Cost:           19.0,
+						CacheHitRate:   floatPtr(85.0),
+						CacheSavedCost: 620.0,
+					},
+				},
 			},
 			Accounts: []AntigravityAccount{
 				{
@@ -282,9 +316,9 @@ func TestStaticAssetsGzipETagAnd304(t *testing.T) {
 	}{
 		{"/", "index.html"},
 		{"/index.html", "index.html"},
-		{"/app.js?v=20261207-1", "app.js"},
-		{"/styles.css?v=20261207-1", "styles.css"},
-		{"/favicon.svg?v=20261207-1", "favicon.svg"},
+		{"/app.js?v=20261207-2", "app.js"},
+		{"/styles.css?v=20261207-2", "styles.css"},
+		{"/favicon.svg?v=20261207-2", "favicon.svg"},
 	}
 
 	for _, tc := range paths {
@@ -509,7 +543,7 @@ func TestSnapshotViewsGzipAndPayloadHierarchy(t *testing.T) {
 	for _, viewName := range []string{"full", "summary", "compact"} {
 		agObj := decodedJSON[viewName]["antigravity"].(map[string]any)
 		agSum := agObj["summary"].(map[string]any)
-		for _, k := range []string{"weighted_success_rate", "weighted_cache_hit_rate", "weighted_cache_hit_rate_24h", "total_cache_saved_cost", "model_usage", "model_usage_24h"} {
+		for _, k := range []string{"weighted_success_rate", "weighted_cache_hit_rate", "weighted_cache_hit_rate_24h", "total_cache_saved_cost", "model_usage", "model_usage_24h", "model_usage_5h", "model_usage_7d"} {
 			if _, exists := agSum[k]; !exists {
 				t.Fatalf("%s view antigravity.summary missing %q", viewName, k)
 			}
@@ -525,11 +559,10 @@ func TestSnapshotViewsGzipAndPayloadHierarchy(t *testing.T) {
 			}
 		}
 		// Single-account dedup: history.model_usage* must be omitted when active_accounts <= 1
-		if _, exists := agHist["model_usage"]; exists {
-			t.Fatalf("%s view single-account history must omit model_usage", viewName)
-		}
-		if _, exists := agHist["model_usage_24h"]; exists {
-			t.Fatalf("%s view single-account history must omit model_usage_24h", viewName)
+		for _, omitted := range []string{"model_usage", "model_usage_24h", "model_usage_5h", "model_usage_7d"} {
+			if _, exists := agHist[omitted]; exists {
+				t.Fatalf("%s view single-account history must omit %s", viewName, omitted)
+			}
 		}
 	}
 	cmpAG := decodedJSON["compact"]["antigravity"].(map[string]any)
@@ -542,12 +575,12 @@ func TestSnapshotViewsGzipAndPayloadHierarchy(t *testing.T) {
 	// 4. tui: omits antigravity account history, aistudio accounts & hourly_buckets; retains lightweight cache metrics, slimmed model_usage*, windows, models & playground
 	tuiAG := decodedJSON["tui"]["antigravity"].(map[string]any)
 	tuiAGSum := tuiAG["summary"].(map[string]any)
-	for _, k := range []string{"active_accounts", "weighted_cache_hit_rate", "weighted_cache_hit_rate_24h", "model_usage", "model_usage_24h"} {
+	for _, k := range []string{"active_accounts", "weighted_cache_hit_rate", "weighted_cache_hit_rate_24h", "model_usage", "model_usage_24h", "model_usage_5h", "model_usage_7d"} {
 		if _, exists := tuiAGSum[k]; !exists {
 			t.Fatalf("tui antigravity.summary missing %q", k)
 		}
 	}
-	for _, field := range []string{"model_usage", "model_usage_24h"} {
+	for _, field := range []string{"model_usage", "model_usage_24h", "model_usage_5h", "model_usage_7d"} {
 		list := tuiAGSum[field].([]any)
 		if len(list) == 0 {
 			t.Fatalf("tui antigravity.summary.%s empty", field)
@@ -887,6 +920,12 @@ func TestMultiAccountModelUsageViewProjectionAndETag(t *testing.T) {
 		acc1.History.ModelUsage24h = []AntigravityModelUsage{
 			{Model: "gemini-4-neon", Requests: 80 + extraReqs, SuccessCalls: 80 + extraReqs, TotalTokens: 30_000_000, Cost: 18.0, CacheHitRate: floatPtr(92.5), CacheSavedCost: 12.1},
 		}
+		acc1.History.ModelUsage5h = []AntigravityModelUsage{
+			{Model: "gemini-4-neon", Requests: 25 + extraReqs, SuccessCalls: 25 + extraReqs, TotalTokens: 9_000_000, Cost: 5.5, CacheHitRate: floatPtr(94.0), CacheSavedCost: 4.2},
+		}
+		acc1.History.ModelUsage7d = []AntigravityModelUsage{
+			{Model: "gemini-4-neon", Requests: 210 + extraReqs, SuccessCalls: 209 + extraReqs, FailureCalls: 1, TotalTokens: 80_000_000, Cost: 48.0, CacheHitRate: floatPtr(91.0), CacheSavedCost: 35.0},
+		}
 		acc2 := acc1
 		acc2.ID = "ag-pro-1"
 		acc2.CodeName = "AG-Pro #1"
@@ -895,6 +934,10 @@ func TestMultiAccountModelUsageViewProjectionAndETag(t *testing.T) {
 			{Model: "claude-sonnet-4-6", Requests: 300, SuccessCalls: 299, FailureCalls: 1, TotalTokens: 90_000_000, Cost: 95.0, CacheHitRate: floatPtr(84.0), CacheSavedCost: 40.0},
 		}
 		acc2.History.ModelUsage24h = nil
+		acc2.History.ModelUsage5h = nil
+		acc2.History.ModelUsage7d = []AntigravityModelUsage{
+			{Model: "claude-sonnet-4-6", Requests: 40, SuccessCalls: 40, TotalTokens: 12_000_000, Cost: 11.0, CacheHitRate: floatPtr(82.0), CacheSavedCost: 5.0},
+		}
 
 		snap.Antigravity.Summary.ActiveAccounts = 2
 		snap.Antigravity.Summary.TierCounts = map[string]int{"Ultra": 1, "Pro": 1}
@@ -904,6 +947,13 @@ func TestMultiAccountModelUsageViewProjectionAndETag(t *testing.T) {
 		}
 		snap.Antigravity.Summary.ModelUsage24h = []AntigravityModelUsage{
 			{Model: "gemini-4-neon", Requests: 80 + extraReqs, SuccessCalls: 80 + extraReqs, TotalTokens: 30_000_000, Cost: 18.0, CacheHitRate: floatPtr(92.5), CacheSavedCost: 12.1},
+		}
+		snap.Antigravity.Summary.ModelUsage5h = []AntigravityModelUsage{
+			{Model: "gemini-4-neon", Requests: 25 + extraReqs, SuccessCalls: 25 + extraReqs, TotalTokens: 9_000_000, Cost: 5.5, CacheHitRate: floatPtr(94.0), CacheSavedCost: 4.2},
+		}
+		snap.Antigravity.Summary.ModelUsage7d = []AntigravityModelUsage{
+			{Model: "gemini-4-neon", Requests: 210 + extraReqs, SuccessCalls: 209 + extraReqs, FailureCalls: 1, TotalTokens: 80_000_000, Cost: 48.0, CacheHitRate: floatPtr(91.0), CacheSavedCost: 35.0},
+			{Model: "claude-sonnet-4-6", Requests: 40, SuccessCalls: 40, TotalTokens: 12_000_000, Cost: 11.0, CacheHitRate: floatPtr(82.0), CacheSavedCost: 5.0},
 		}
 		snap.Antigravity.Accounts = []AntigravityAccount{acc1, acc2}
 		return snap
@@ -933,8 +983,10 @@ func TestMultiAccountModelUsageViewProjectionAndETag(t *testing.T) {
 		sum := ag["summary"].(map[string]any)
 		muAll := sum["model_usage"].([]any)
 		mu24 := sum["model_usage_24h"].([]any)
-		if len(muAll) != 2 || len(mu24) != 1 {
-			t.Fatalf("view=%s unexpected summary model_usage lens: all=%d 24h=%d", view, len(muAll), len(mu24))
+		mu5h := sum["model_usage_5h"].([]any)
+		mu7d := sum["model_usage_7d"].([]any)
+		if len(muAll) != 2 || len(mu24) != 1 || len(mu5h) != 1 || len(mu7d) != 2 {
+			t.Fatalf("view=%s unexpected summary model_usage lens: all=%d 24h=%d 5h=%d 7d=%d", view, len(muAll), len(mu24), len(mu5h), len(mu7d))
 		}
 		accs := ag["accounts"].([]any)
 		if len(accs) != 2 {
@@ -943,11 +995,10 @@ func TestMultiAccountModelUsageViewProjectionAndETag(t *testing.T) {
 		acc0 := accs[0].(map[string]any)
 		if view == "full" {
 			h0 := acc0["history"].(map[string]any)
-			if _, ok := h0["model_usage"]; !ok {
-				t.Fatalf("full view multi-account must include accounts[0].history.model_usage")
-			}
-			if _, ok := h0["model_usage_24h"]; !ok {
-				t.Fatalf("full view multi-account must include accounts[0].history.model_usage_24h")
+			for _, field := range []string{"model_usage", "model_usage_24h", "model_usage_5h", "model_usage_7d"} {
+				if _, ok := h0[field]; !ok {
+					t.Fatalf("full view multi-account must include accounts[0].history.%s", field)
+				}
 			}
 			firstSum := muAll[0].(map[string]any)
 			if firstSum["success_calls"] == nil || firstSum["failure_calls"] == nil {
@@ -955,22 +1006,23 @@ func TestMultiAccountModelUsageViewProjectionAndETag(t *testing.T) {
 			}
 		} else if view == "summary" || view == "compact" {
 			h0 := acc0["history"].(map[string]any)
-			if _, exists := h0["model_usage"]; exists {
-				t.Fatalf("%s view must omit per-account history.model_usage", view)
-			}
-			if _, exists := h0["model_usage_24h"]; exists {
-				t.Fatalf("%s view must omit per-account history.model_usage_24h", view)
+			for _, field := range []string{"model_usage", "model_usage_24h", "model_usage_5h", "model_usage_7d"} {
+				if _, exists := h0[field]; exists {
+					t.Fatalf("%s view must omit per-account history.%s", view, field)
+				}
 			}
 		} else if view == "tui" {
 			if _, exists := acc0["history"]; exists {
 				t.Fatalf("tui view must omit account history")
 			}
-			firstSum := muAll[0].(map[string]any)
-			if _, exists := firstSum["success_calls"]; exists {
-				t.Fatalf("tui view must strip success_calls from summary.model_usage")
-			}
-			if _, exists := firstSum["failure_calls"]; exists {
-				t.Fatalf("tui view must strip failure_calls from summary.model_usage")
+			for _, field := range []string{"model_usage", "model_usage_24h", "model_usage_5h", "model_usage_7d"} {
+				firstSum := sum[field].([]any)[0].(map[string]any)
+				if _, exists := firstSum["success_calls"]; exists {
+					t.Fatalf("tui view must strip success_calls from summary.%s", field)
+				}
+				if _, exists := firstSum["failure_calls"]; exists {
+					t.Fatalf("tui view must strip failure_calls from summary.%s", field)
+				}
 			}
 		}
 	}

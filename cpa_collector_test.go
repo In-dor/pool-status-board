@@ -2127,5 +2127,546 @@ func TestAntigravityModelUsageAggregationWhitelistAndDeterminism(t *testing.T) {
 	})
 }
 
+func TestAntigravityCycleSynced5hAnd7dModelUsage(t *testing.T) {
+	t.Run("distinct bucket cycle starts, dormant/stale zeroing, Pro Argon isolation & multi-account merge", func(t *testing.T) {
+		tmpAuths := t.TempDir()
+		tmpLamp := t.TempDir()
+
+		ultraFile := "ag-ultra-cycle.json"
+		proFile := "ag-pro-cycle.json"
+		if err := os.WriteFile(filepath.Join(tmpAuths, ultraFile), []byte(`{"type":"antigravity","disabled":false,"email":"ultra-cycle@example.invalid"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tmpAuths, proFile), []byte(`{"type":"antigravity","disabled":false,"email":"pro-cycle@example.invalid"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ultraIdx := computeCPAAuthIndex("antigravity", "/root/.cli-proxy-api", ultraFile)
+		proIdx := computeCPAAuthIndex("antigravity", "/root/.cli-proxy-api", proFile)
+
+		now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+		nowSec := now.Unix()
+		const dur5h = 5 * time.Hour
+		const dur7d = 7 * 24 * time.Hour
+
+		// Ultra active windows:
+		//  - gemini_5h: started 2h ago (rem 85%)
+		//  - claude_5h: started 40m ago (rem 92%) -- DIFFERENT cycle start!
+		//  - gemini_weekly: started 3d ago (rem 70%)
+		//  - claude_weekly: DORMANT unopened 100% (reset = obs + 7d) -> MUST NOT count!
+		uG5Start := now.Add(-2 * time.Hour)
+		uC5Start := now.Add(-40 * time.Minute)
+		uG7Start := now.Add(-3 * 24 * time.Hour)
+		uC7Obs := now.Add(-5 * time.Minute)
+
+		// Pro windows:
+		//  - gemini_5h: STALE (expired 1h ago) -> MUST NOT count!
+		//  - claude_5h: DORMANT unopened 100% -> MUST NOT count!
+		//  - gemini_weekly: started 4d ago (rem 60%)
+		//  - claude_weekly: started 2d ago (rem 90%)
+		//  - argon_weekly: started 1d ago (rem 80%) -- Pro-only independent Argon bucket!
+		pG5ResetStale := now.Add(-1 * time.Hour)
+		pC5Obs := now.Add(-5 * time.Minute)
+		pG7Start := now.Add(-4 * 24 * time.Hour)
+		pC7Start := now.Add(-2 * 24 * time.Hour)
+		pA7Start := now.Add(-1 * 24 * time.Hour)
+
+		lampState := map[string]any{
+			"plans": map[string]any{
+				ultraIdx: map[string]any{"plan": "Ultra", "checked": nowSec},
+				proIdx:   map[string]any{"plan": "Pro", "checked": nowSec},
+			},
+			"groups": map[string]any{
+				"antigravity:" + ultraIdx + ":antigravity:gemini-models": map[string]any{
+					"last_seen": nowSec - 120,
+					"windows": map[string]any{
+						"gemini-5h":     map[string]any{"remaining": 85.0, "reset": uG5Start.Add(dur5h).Format(time.RFC3339), "last_seen": nowSec - 120},
+						"gemini-weekly": map[string]any{"remaining": 70.0, "reset": uG7Start.Add(dur7d).Format(time.RFC3339), "last_seen": nowSec - 120},
+					},
+				},
+				"antigravity:" + ultraIdx + ":antigravity:claude-and-gpt-models": map[string]any{
+					"last_seen": nowSec - 120,
+					"windows": map[string]any{
+						"3p-5h":     map[string]any{"remaining": 92.0, "reset": uC5Start.Add(dur5h).Format(time.RFC3339), "last_seen": nowSec - 120},
+						"3p-weekly": map[string]any{"remaining": 100.0, "reset": uC7Obs.Add(dur7d).Format(time.RFC3339), "last_seen": uC7Obs.Unix()},
+					},
+				},
+				"antigravity:" + proIdx + ":antigravity:gemini-models": map[string]any{
+					"last_seen": nowSec - 120,
+					"windows": map[string]any{
+						"gemini-5h":     map[string]any{"remaining": 40.0, "reset": pG5ResetStale.Format(time.RFC3339), "last_seen": nowSec - 7200},
+						"gemini-weekly": map[string]any{"remaining": 60.0, "reset": pG7Start.Add(dur7d).Format(time.RFC3339), "last_seen": nowSec - 120},
+					},
+				},
+				"antigravity:" + proIdx + ":antigravity:claude-and-gpt-models": map[string]any{
+					"last_seen": nowSec - 120,
+					"windows": map[string]any{
+						"3p-5h":     map[string]any{"remaining": 100.0, "reset": pC5Obs.Add(dur5h).Format(time.RFC3339), "last_seen": pC5Obs.Unix()},
+						"3p-weekly": map[string]any{"remaining": 90.0, "reset": pC7Start.Add(dur7d).Format(time.RFC3339), "last_seen": nowSec - 120},
+					},
+				},
+				"antigravity:" + proIdx + ":antigravity:gemini-4-argon": map[string]any{
+					"last_seen": nowSec - 120,
+					"windows": map[string]any{
+						"gemini-argon-wtu-weekly": map[string]any{"remaining": 80.0, "reset": pA7Start.Add(dur7d).Format(time.RFC3339), "last_seen": nowSec - 120},
+					},
+				},
+			},
+		}
+		rawLamp, _ := json.Marshal(lampState)
+		if err := os.WriteFile(filepath.Join(tmpLamp, "state.json"), rawLamp, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v0/management/auth-files":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"files": []map[string]any{
+						{"name": ultraFile, "provider": "antigravity", "auth_index": ultraIdx, "disabled": false},
+						{"name": proFile, "provider": "antigravity", "auth_index": proIdx, "disabled": false},
+					},
+				})
+			case "/v0/management/monitoring/account-history":
+				var req cpampHistoryReq
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				items := make([]map[string]any, 0, len(req.Accounts))
+				for _, a := range req.Accounts {
+					items = append(items, map[string]any{
+						"row_key": a.RowKey, "matched": true,
+						"total_requests": 500, "success_calls": 495, "failure_calls": 5,
+						"total_tokens": 20_000_000, "total_cost": 50.0,
+					})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+			case "/v0/management/monitoring/account-window-usage":
+				var req cpampWindowUsageReq
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				items := make([]map[string]any, 0, len(req.Windows))
+				for _, tgt := range req.Windows {
+					// Return 0 for dormant windows (claude_weekly on Ultra, claude_5h on Pro)
+					if (tgt.AuthIndex == ultraIdx && tgt.WindowKey == "claude_weekly") ||
+						(tgt.AuthIndex == proIdx && tgt.WindowKey == "claude_5h") {
+						items = append(items, map[string]any{
+							"request_key": tgt.RequestKey, "matched": true,
+							"total_requests": 0, "total_tokens": 0, "total_cost": 0,
+						})
+						continue
+					}
+					items = append(items, map[string]any{
+						"request_key": tgt.RequestKey, "matched": true,
+						"total_requests": 10, "total_tokens": 1_000_000, "total_cost": 2.0,
+					})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+			case "/v0/management/model-prices":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"prices": map[string]any{
+						"gemini-4-neon":     map[string]any{"prompt": 3.0, "cacheRead": 0.15},
+						"gemini-4-argon":    map[string]any{"prompt": 4.0, "cacheRead": 0.40},
+						"claude-sonnet-4-6": map[string]any{"prompt": 3.0, "cacheRead": 0.30},
+						"claude-opus-4-6":   map[string]any{"prompt": 5.0, "cacheRead": 0.50},
+					},
+				})
+			case "/v0/management/monitoring/analytics":
+				var req cpampAnalyticsReq
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					http.Error(w, "bad req", http.StatusBadRequest)
+					return
+				}
+				switch req.FromMs {
+				case uG5Start.UnixMilli():
+					// Contains gemini-4-neon, gemini-4-argon (Ultra counts under gemini!),
+					// PLUS stale claude-sonnet-4-6 from before uC5Start (MUST BE IGNORED by gemini_5h!)
+					// PLUS a disabled/unknown auth_index (MUST BE IGNORED!)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"account_stats": []map[string]any{
+							{
+								"auth_provider_snapshot": "antigravity",
+								"auth_indices":           []string{ultraIdx},
+								"models": []map[string]any{
+									{"model": " Gemini-4-Neon ", "calls": 30, "success_calls": 29, "failure_calls": 1, "input_tokens": 2_000_000, "cache_read_tokens": 1_800_000, "total_tokens": 2_200_000, "cost": 6.124},
+									{"model": "gemini-4-argon", "calls": 5, "success_calls": 5, "input_tokens": 500_000, "cache_read_tokens": 250_000, "total_tokens": 600_000, "cost": 1.5},
+									{"model": "claude-sonnet-4-6", "calls": 99, "success_calls": 99, "total_tokens": 9_000_000, "cost": 99.0},
+								},
+							},
+							{
+								"auth_provider_snapshot": "antigravity",
+								"auth_indices":           []string{"deadbeef99990000"},
+								"models": []map[string]any{
+									{"model": "gemini-4-neon", "calls": 777, "total_tokens": 77_000_000, "cost": 77.0},
+								},
+							},
+						},
+					})
+				case uC5Start.UnixMilli():
+					// Contains claude-sonnet-4-6 from [uC5Start, now] PLUS gemini calls (MUST BE IGNORED by claude_5h!)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"account_stats": []map[string]any{
+							{
+								"auth_provider_snapshot": "antigravity",
+								"auth_indices":           []string{ultraIdx},
+								"models": []map[string]any{
+									{"model": "claude-sonnet-4-6", "calls": 12, "success_calls": 12, "input_tokens": 1_000_000, "cache_read_tokens": 800_000, "total_tokens": 1_100_000, "cost": 3.456},
+									{"model": "gemini-4-neon", "calls": 10, "success_calls": 10, "total_tokens": 800_000, "cost": 2.0},
+								},
+							},
+						},
+					})
+				case uG7Start.UnixMilli():
+					// Ultra 7d: gemini_weekly active, claude_weekly DORMANT -> claude MUST NOT appear!
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"account_stats": []map[string]any{
+							{
+								"auth_provider_snapshot": "antigravity",
+								"auth_indices":           []string{ultraIdx},
+								"models": []map[string]any{
+									{"model": "gemini-4-neon", "calls": 200, "success_calls": 198, "failure_calls": 2, "input_tokens": 10_000_000, "cache_read_tokens": 9_000_000, "total_tokens": 11_000_000, "cost": 30.0},
+									{"model": "gemini-4-argon", "calls": 10, "success_calls": 10, "input_tokens": 1_000_000, "cache_read_tokens": 500_000, "total_tokens": 1_200_000, "cost": 3.0},
+									{"model": "claude-sonnet-4-6", "calls": 88, "success_calls": 88, "total_tokens": 8_000_000, "cost": 88.0},
+								},
+							},
+						},
+					})
+				case pG7Start.UnixMilli():
+					// Pro gemini_weekly: MUST include gemini-4-neon, MUST EXCLUDE gemini-4-argon (Pro has argon_weekly!) & claude!
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"account_stats": []map[string]any{
+							{
+								"auth_provider_snapshot": "antigravity",
+								"auth_indices":           []string{proIdx},
+								"models": []map[string]any{
+									{"model": "gemini-4-neon", "calls": 100, "success_calls": 100, "input_tokens": 2_000_000, "cache_read_tokens": 1_000_000, "total_tokens": 2_500_000, "cost": 10.0},
+									{"model": "gemini-4-argon", "calls": 999, "success_calls": 999, "total_tokens": 99_000_000, "cost": 999.0},
+									{"model": "claude-opus-4-6", "calls": 555, "success_calls": 555, "total_tokens": 55_000_000, "cost": 555.0},
+								},
+							},
+						},
+					})
+				case pC7Start.UnixMilli():
+					// Pro claude_weekly: ONLY claude/gpt models
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"account_stats": []map[string]any{
+							{
+								"auth_provider_snapshot": "antigravity",
+								"auth_indices":           []string{proIdx},
+								"models": []map[string]any{
+									{"model": "claude-opus-4-6", "calls": 25, "success_calls": 24, "failure_calls": 1, "input_tokens": 1_000_000, "cache_read_tokens": 700_000, "total_tokens": 1_200_000, "cost": 8.5},
+									{"model": "gemini-4-neon", "calls": 333, "total_tokens": 33_000_000, "cost": 33.0},
+								},
+							},
+						},
+					})
+				case pA7Start.UnixMilli():
+					// Pro argon_weekly: ONLY argon models!
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"account_stats": []map[string]any{
+							{
+								"auth_provider_snapshot": "antigravity",
+								"auth_indices":           []string{proIdx},
+								"models": []map[string]any{
+									{"model": "gemini-4-argon", "calls": 20, "success_calls": 20, "input_tokens": 1_000_000, "cache_read_tokens": 700_000, "total_tokens": 1_100_000, "cost": 4.2},
+									{"model": "gemini-4-neon", "calls": 444, "total_tokens": 44_000_000, "cost": 44.0},
+								},
+							},
+						},
+					})
+				default:
+					// All-time & 24h minimal response
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"account_stats": []map[string]any{
+							{
+								"auth_provider_snapshot": "antigravity",
+								"auth_indices":           []string{ultraIdx},
+								"models": []map[string]any{
+									{"model": "gemini-4-neon", "calls": 300, "success_calls": 300, "input_tokens": 15_000_000, "cache_read_tokens": 13_500_000, "total_tokens": 16_000_000, "cost": 45.0},
+								},
+							},
+						},
+					})
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := NewCPACollector(CPAConfig{
+			AuthsDir:         tmpAuths,
+			LamplighterDir:   tmpLamp,
+			ContainerAuthDir: "/root/.cli-proxy-api",
+			CPAMPBaseURL:     srv.URL,
+			AdminKeyEnv:      "test-admin-key",
+		})
+		c.nowFn = func() time.Time { return now }
+
+		pool := c.Collect(context.Background())
+		if len(pool.Accounts) != 2 {
+			t.Fatalf("accounts = %d, want 2", len(pool.Accounts))
+		}
+
+		// Locate Ultra (#0) and Pro (#1) accounts
+		ultraAcc := pool.Accounts[0]
+		proAcc := pool.Accounts[1]
+		if ultraAcc.Tier != "Ultra" || proAcc.Tier != "Pro" {
+			t.Fatalf("unexpected tiers: %s, %s", ultraAcc.Tier, proAcc.Tier)
+		}
+
+		// 1. Pro 5h MUST be nil (gemini_5h stale, claude_5h dormant)
+		if proAcc.History.ModelUsage5h != nil {
+			t.Fatalf("Pro account 5h must be nil (stale + dormant), got %+v", proAcc.History.ModelUsage5h)
+		}
+
+		// 2. Ultra 5h & Pool 5h: gemini-4-neon (30 from uG5Start), claude-sonnet-4-6 (12 from uC5Start), gemini-4-argon (5 from uG5Start)
+		if len(pool.Summary.ModelUsage5h) != 3 {
+			t.Fatalf("Summary.ModelUsage5h len = %d, want 3: %+v", len(pool.Summary.ModelUsage5h), pool.Summary.ModelUsage5h)
+		}
+		if pool.Summary.ModelUsage5h[0].Model != "gemini-4-neon" || pool.Summary.ModelUsage5h[0].Requests != 30 || pool.Summary.ModelUsage5h[0].Cost != 6.12 {
+			t.Fatalf("5h[0] mismatch: %+v", pool.Summary.ModelUsage5h[0])
+		}
+		if pool.Summary.ModelUsage5h[0].CacheHitRate == nil || *pool.Summary.ModelUsage5h[0].CacheHitRate != 90.0 || pool.Summary.ModelUsage5h[0].CacheSavedCost != 5.13 {
+			t.Fatalf("5h[0] cache mismatch: %+v", pool.Summary.ModelUsage5h[0])
+		}
+		if pool.Summary.ModelUsage5h[1].Model != "claude-sonnet-4-6" || pool.Summary.ModelUsage5h[1].Requests != 12 || pool.Summary.ModelUsage5h[1].Cost != 3.46 {
+			t.Fatalf("5h[1] mismatch (must come from uC5Start, NOT uG5Start 99!): %+v", pool.Summary.ModelUsage5h[1])
+		}
+		if pool.Summary.ModelUsage5h[2].Model != "gemini-4-argon" || pool.Summary.ModelUsage5h[2].Requests != 5 {
+			t.Fatalf("5h[2] mismatch (Ultra maps argon under gemini_5h): %+v", pool.Summary.ModelUsage5h[2])
+		}
+		if len(ultraAcc.History.ModelUsage5h) != 3 {
+			t.Fatalf("Ultra per-account 5h len = %d, want 3", len(ultraAcc.History.ModelUsage5h))
+		}
+
+		// 3. Ultra 7d: gemini-4-neon (200), gemini-4-argon (10); NO claude-sonnet-4-6 (claude_weekly dormant!)
+		if len(ultraAcc.History.ModelUsage7d) != 2 {
+			t.Fatalf("Ultra 7d len = %d, want 2 (dormant claude_weekly excluded): %+v", len(ultraAcc.History.ModelUsage7d), ultraAcc.History.ModelUsage7d)
+		}
+		for _, m := range ultraAcc.History.ModelUsage7d {
+			if m.Model == "claude-sonnet-4-6" {
+				t.Fatalf("dormant claude_weekly leaked into Ultra 7d: %+v", ultraAcc.History.ModelUsage7d)
+			}
+		}
+
+		// 4. Pro 7d: gemini-4-neon (100 from pG7Start), claude-opus-4-6 (25 from pC7Start), gemini-4-argon (20 from pA7Start, NOT 999 from pG7Start!)
+		if len(proAcc.History.ModelUsage7d) != 3 {
+			t.Fatalf("Pro 7d len = %d, want 3: %+v", len(proAcc.History.ModelUsage7d), proAcc.History.ModelUsage7d)
+		}
+		if proAcc.History.ModelUsage7d[0].Model != "gemini-4-neon" || proAcc.History.ModelUsage7d[0].Requests != 100 {
+			t.Fatalf("Pro 7d[0] mismatch: %+v", proAcc.History.ModelUsage7d[0])
+		}
+		if proAcc.History.ModelUsage7d[1].Model != "claude-opus-4-6" || proAcc.History.ModelUsage7d[1].Requests != 25 {
+			t.Fatalf("Pro 7d[1] mismatch: %+v", proAcc.History.ModelUsage7d[1])
+		}
+		if proAcc.History.ModelUsage7d[2].Model != "gemini-4-argon" || proAcc.History.ModelUsage7d[2].Requests != 20 {
+			t.Fatalf("Pro 7d[2] mismatch (must isolate Pro argon_weekly=20, not pG7=999): %+v", proAcc.History.ModelUsage7d[2])
+		}
+
+		// 5. Pool Summary 7d merges Ultra + Pro accurately:
+		//    - gemini-4-neon: req=200+100=300, tok=13.5M, cost=40.0, hit=(9M+1M)/(10M+2M)=83.33%
+		//    - gemini-4-argon: req=10+20=30, tok=2.3M, cost=7.2, hit=(0.5M+0.7M)/(1M+1M)=60.0%
+		//    - claude-opus-4-6: req=25, tok=1.2M, cost=8.5
+		if len(pool.Summary.ModelUsage7d) != 3 {
+			t.Fatalf("Summary.ModelUsage7d len = %d, want 3: %+v", len(pool.Summary.ModelUsage7d), pool.Summary.ModelUsage7d)
+		}
+		p7Neon := pool.Summary.ModelUsage7d[0]
+		if p7Neon.Model != "gemini-4-neon" || p7Neon.Requests != 300 || p7Neon.Cost != 40.0 || p7Neon.CacheHitRate == nil || *p7Neon.CacheHitRate != 83.33 {
+			t.Fatalf("pool 7d neon mismatch: %+v", p7Neon)
+		}
+		p7Argon := pool.Summary.ModelUsage7d[1]
+		if p7Argon.Model != "gemini-4-argon" || p7Argon.Requests != 30 || p7Argon.Cost != 7.2 || p7Argon.CacheHitRate == nil || *p7Argon.CacheHitRate != 60.0 {
+			t.Fatalf("pool 7d argon mismatch: %+v", p7Argon)
+		}
+		p7Opus := pool.Summary.ModelUsage7d[2]
+		if p7Opus.Model != "claude-opus-4-6" || p7Opus.Requests != 25 || p7Opus.Cost != 8.5 {
+			t.Fatalf("pool 7d opus mismatch: %+v", p7Opus)
+		}
+	})
+
+	t.Run("coalesces identical cycle starts into single query & preserves ETag across idle polls and resets", func(t *testing.T) {
+		tmpAuths := t.TempDir()
+		tmpLamp := t.TempDir()
+		authFile := "ag-coalesce-1.json"
+		if err := os.WriteFile(filepath.Join(tmpAuths, authFile), []byte(`{"type":"antigravity","disabled":false,"email":"coalesce@example.invalid"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		authIdx := computeCPAAuthIndex("antigravity", "/root/.cli-proxy-api", authFile)
+
+		baseNow := time.Date(2026, 12, 7, 14, 0, 0, 0, time.UTC)
+		fakeNow := baseNow
+		sharedStart := baseNow.Add(-90 * time.Minute)
+		const dur5h = 5 * time.Hour
+		const dur7d = 7 * 24 * time.Hour
+
+		writeLamp := func(g5Rem float64, g5Reset time.Time, g5Obs time.Time) {
+			st := map[string]any{
+				"plans": map[string]any{authIdx: map[string]any{"plan": "Ultra", "checked": fakeNow.Unix()}},
+				"groups": map[string]any{
+					"antigravity:" + authIdx + ":antigravity:gemini-models": map[string]any{
+						"last_seen": g5Obs.Unix(),
+						"windows": map[string]any{
+							"gemini-5h":     map[string]any{"remaining": g5Rem, "reset": g5Reset.Format(time.RFC3339), "last_seen": g5Obs.Unix()},
+							"gemini-weekly": map[string]any{"remaining": 95.0, "reset": sharedStart.Add(dur7d).Format(time.RFC3339), "last_seen": g5Obs.Unix()},
+						},
+					},
+					"antigravity:" + authIdx + ":antigravity:claude-and-gpt-models": map[string]any{
+						"last_seen": g5Obs.Unix(),
+						"windows": map[string]any{
+							// Shares exact same cycle start as gemini_5h AND gemini_weekly!
+							"3p-5h": map[string]any{"remaining": 90.0, "reset": sharedStart.Add(dur5h).Format(time.RFC3339), "last_seen": g5Obs.Unix()},
+						},
+					},
+				},
+			}
+			b, _ := json.Marshal(st)
+			if err := os.WriteFile(filepath.Join(tmpLamp, "state.json"), b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeLamp(88.0, sharedStart.Add(dur5h), baseNow.Add(-2*time.Minute))
+
+		var analyticsCalls atomic.Int32
+		var reqFroms []int64
+		var mu sync.Mutex
+		var g5ResetToZero atomic.Bool
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v0/management/auth-files":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"files": []map[string]any{
+						{"name": authFile, "provider": "antigravity", "auth_index": authIdx, "disabled": false},
+					},
+				})
+			case "/v0/management/monitoring/account-history":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []map[string]any{
+						{
+							"row_key": "ag-row-0", "matched": true,
+							"total_requests": 100, "success_calls": 100,
+							"total_tokens": 5_000_000, "total_cost": 10.0,
+							"latest_request": map[string]any{"timestamp_ms": baseNow.Add(-60 * time.Second).UnixMilli(), "ok": true},
+						},
+					},
+				})
+			case "/v0/management/monitoring/account-window-usage":
+				var req cpampWindowUsageReq
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				items := make([]map[string]any, 0, len(req.Windows))
+				for _, tgt := range req.Windows {
+					if g5ResetToZero.Load() && tgt.WindowKey == "gemini_5h" {
+						items = append(items, map[string]any{
+							"request_key": tgt.RequestKey, "matched": true,
+							"total_requests": 0, "total_tokens": 0, "total_cost": 0,
+						})
+						continue
+					}
+					items = append(items, map[string]any{
+						"request_key": tgt.RequestKey, "matched": true,
+						"total_requests": 20, "total_tokens": 1_000_000, "total_cost": 2.5,
+					})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+			case "/v0/management/model-prices":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"prices": map[string]any{
+						"gemini-4-neon":     map[string]any{"prompt": 3.0, "cacheRead": 0.15},
+						"claude-sonnet-4-6": map[string]any{"prompt": 3.0, "cacheRead": 0.30},
+					},
+				})
+			case "/v0/management/monitoring/analytics":
+				analyticsCalls.Add(1)
+				var req cpampAnalyticsReq
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				mu.Lock()
+				reqFroms = append(reqFroms, req.FromMs)
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"account_stats": []map[string]any{
+						{
+							"auth_provider_snapshot": "antigravity",
+							"auth_indices":           []string{authIdx},
+							"models": []map[string]any{
+								{"model": "gemini-4-neon", "calls": 20, "success_calls": 20, "input_tokens": 1_000_000, "cache_read_tokens": 900_000, "total_tokens": 1_200_000, "cost": 2.5},
+								{"model": "claude-sonnet-4-6", "calls": 8, "success_calls": 8, "input_tokens": 500_000, "cache_read_tokens": 400_000, "total_tokens": 600_000, "cost": 1.8},
+							},
+						},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c := NewCPACollector(CPAConfig{
+			AuthsDir:         tmpAuths,
+			LamplighterDir:   tmpLamp,
+			ContainerAuthDir: "/root/.cli-proxy-api",
+			CPAMPBaseURL:     srv.URL,
+			AdminKeyEnv:      "test-admin-key",
+		})
+		c.nowFn = func() time.Time { return fakeNow }
+
+		// 1. Initial collect: gemini_5h, claude_5h, gemini_weekly ALL share sharedStart!
+		//    Must coalesce into EXACTLY 3 analytics requests (all + 24h + 1 shared cycle), NOT 5!
+		pool1 := c.Collect(context.Background())
+		if got := analyticsCalls.Load(); got != 3 {
+			mu.Lock()
+			fCopy := append([]int64(nil), reqFroms...)
+			mu.Unlock()
+			t.Fatalf("coalesced analyticsCalls = %d (froms=%v), want exactly 3 (all + 24h + 1 shared cycle)", got, fCopy)
+		}
+		// Single-account dedup: History.ModelUsage5h / 7d MUST be nil!
+		if pool1.Accounts[0].History.ModelUsage5h != nil || pool1.Accounts[0].History.ModelUsage7d != nil {
+			t.Fatalf("single-account dedup violated for 5h/7d: 5h=%+v 7d=%+v", pool1.Accounts[0].History.ModelUsage5h, pool1.Accounts[0].History.ModelUsage7d)
+		}
+		// 5h has both gemini-4-neon (20) and claude-sonnet-4-6 (8); 7d has ONLY gemini-4-neon (20)
+		if len(pool1.Summary.ModelUsage5h) != 2 || len(pool1.Summary.ModelUsage7d) != 1 {
+			t.Fatalf("unexpected coalesced 5h/7d lens: 5h=%+v 7d=%+v", pool1.Summary.ModelUsage5h, pool1.Summary.ModelUsage7d)
+		}
+
+		st1 := &BoardState{}
+		st1.Set(Snapshot{GeneratedAtMs: fakeNow.UnixMilli(), RefreshIntervalSeconds: 15, Antigravity: pool1})
+		etags1 := map[string]string{}
+		for _, v := range []string{snapshotViewFull, snapshotViewSummary, snapshotViewCompact, snapshotViewTUI} {
+			entry, _ := st1.GetView(v)
+			etags1[v] = entry.etag
+		}
+
+		// 2. Idle 15s poll: 0 new analytics calls, semantic ETag MUST remain identical across all 4 views!
+		fakeNow = fakeNow.Add(15 * time.Second)
+		pool2 := c.Collect(context.Background())
+		if got := analyticsCalls.Load(); got != 3 {
+			t.Fatalf("idle poll must hit cache: analyticsCalls = %d, want 3", got)
+		}
+		st2 := &BoardState{}
+		st2.Set(Snapshot{GeneratedAtMs: fakeNow.UnixMilli(), RefreshIntervalSeconds: 15, Antigravity: pool2})
+		for _, v := range []string{snapshotViewFull, snapshotViewSummary, snapshotViewCompact, snapshotViewTUI} {
+			entry, _ := st2.GetView(v)
+			if entry.etag != etags1[v] {
+				t.Fatalf("view=%s idle semantic ETag drifted: %q != %q", v, entry.etag, etags1[v])
+			}
+		}
+
+		// 3. gemini_5h resets to 100% unopened dormant (even with NO new requests, only 5s later!):
+		//    windowCyclesSig changes -> MUST invalidate immediately -> gemini-4-neon drops out of 5h, only claude-sonnet-4-6 remains!
+		fakeNow = fakeNow.Add(5 * time.Second)
+		g5ResetToZero.Store(true)
+		writeLamp(100.0, fakeNow.Add(dur5h), fakeNow)
+		pool3 := c.Collect(context.Background())
+		if len(pool3.Summary.ModelUsage5h) != 1 || pool3.Summary.ModelUsage5h[0].Model != "claude-sonnet-4-6" {
+			t.Fatalf("after gemini_5h reset to dormant, expected only claude-sonnet-4-6 in 5h, got %+v", pool3.Summary.ModelUsage5h)
+		}
+		st3 := &BoardState{}
+		st3.Set(Snapshot{GeneratedAtMs: fakeNow.UnixMilli(), RefreshIntervalSeconds: 15, Antigravity: pool3})
+		for _, v := range []string{snapshotViewFull, snapshotViewSummary, snapshotViewCompact, snapshotViewTUI} {
+			entry, _ := st3.GetView(v)
+			if entry.etag == etags1[v] {
+				t.Fatalf("view=%s ETag must update after window cycle reset", v)
+			}
+		}
+	})
+}
+
+
 
 
