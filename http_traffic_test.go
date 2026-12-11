@@ -316,9 +316,9 @@ func TestStaticAssetsGzipETagAnd304(t *testing.T) {
 	}{
 		{"/", "index.html"},
 		{"/index.html", "index.html"},
-		{"/app.js?v=20261207-2", "app.js"},
-		{"/styles.css?v=20261207-2", "styles.css"},
-		{"/favicon.svg?v=20261207-2", "favicon.svg"},
+		{"/app.js?v=20261211-1", "app.js"},
+		{"/styles.css?v=20261211-1", "styles.css"},
+		{"/favicon.svg?v=20261211-1", "favicon.svg"},
 	}
 
 	for _, tc := range paths {
@@ -1048,6 +1048,52 @@ func TestMultiAccountModelUsageViewProjectionAndETag(t *testing.T) {
 		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK || rec.Header().Get("ETag") == etags[view] {
 			t.Fatalf("view=%s changed model usage expected 200 with new ETag, got %d etag=%q", view, rec.Code, rec.Header().Get("ETag"))
+		}
+	}
+}
+
+func TestSharedHistoryMetaProjectionAcrossViews(t *testing.T) {
+	subWeb, _ := fs.Sub(webFS, "web")
+	anchor := int64(1796900000000)
+
+	snap := makeSyntheticSnapshot(anchor, anchor, 78.0)
+	snap.Antigravity.Accounts[0].SharedHistory = &AntigravitySharedHistoryMeta{
+		ActiveMembers:     1,
+		HistoricalMembers: 2,
+		Scope:             "all",
+	}
+
+	state := &BoardState{}
+	state.Set(snap)
+	handler, err := newAppHandler(AppConfig{RefreshIntervalSeconds: 15}, state, nil, nil, context.Background(), subWeb)
+	if err != nil {
+		t.Fatalf("newAppHandler: %v", err)
+	}
+
+	for _, view := range []string{"full", "summary", "compact", "tui"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/snapshot?view="+view, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("view=%s status=%d", view, rec.Code)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("view=%s unmarshal: %v", view, err)
+		}
+		acc0 := payload["antigravity"].(map[string]any)["accounts"].([]any)[0].(map[string]any)
+		sh, exists := acc0["shared_history"]
+		if view == "tui" {
+			if exists {
+				t.Fatalf("tui view should omit shared_history, got %+v", sh)
+			}
+			continue
+		}
+		if !exists {
+			t.Fatalf("%s view missing shared_history", view)
+		}
+		shm := sh.(map[string]any)
+		if int(shm["active_members"].(float64)) != 1 || int(shm["historical_members"].(float64)) != 2 || shm["scope"].(string) != "all" {
+			t.Fatalf("%s view unexpected shared_history: %+v", view, shm)
 		}
 	}
 }

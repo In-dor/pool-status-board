@@ -58,16 +58,23 @@ type AntigravityWindowAverage struct {
 	AccountCount        int     `json:"account_count"`
 }
 
+type AntigravitySharedHistoryMeta struct {
+	ActiveMembers     int    `json:"active_members"`
+	HistoricalMembers int    `json:"historical_members"`
+	Scope             string `json:"scope"` // all | cycle
+}
+
 type AntigravityAccount struct {
-	ID          string                    `json:"id"`
-	CodeName    string                    `json:"code_name"`
-	Tier        string                    `json:"tier"`   // Ultra | Pro | Free | Unknown
-	Status      string                    `json:"status"` // available | limited | exhausted | unknown
-	StatusLabel string                    `json:"status_label"`
-	History     AntigravityAccountHistory `json:"history"`
-	Windows     []AntigravityWindow       `json:"windows"`
-	HasHistory  bool                      `json:"has_history"`
-	Trend24h    []AntigravityTrendSeries  `json:"trend_24h,omitempty"`
+	ID            string                        `json:"id"`
+	CodeName      string                        `json:"code_name"`
+	Tier          string                        `json:"tier"`   // Ultra | Pro | Free | Unknown
+	Status        string                        `json:"status"` // available | limited | exhausted | unknown
+	StatusLabel   string                        `json:"status_label"`
+	SharedHistory *AntigravitySharedHistoryMeta `json:"shared_history,omitempty"`
+	History       AntigravityAccountHistory     `json:"history"`
+	Windows       []AntigravityWindow           `json:"windows"`
+	HasHistory    bool                          `json:"has_history"`
+	Trend24h      []AntigravityTrendSeries      `json:"trend_24h,omitempty"`
 }
 
 type AntigravityAccountHistory struct {

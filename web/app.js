@@ -1049,7 +1049,10 @@
       .map(w => `${w.key}:${w.observed_at_ms || 0}:${w.reset_at_ms || 0}:${w.remaining_percent ?? ''}:${w.stale ? 1 : 0}`)
       .sort()
       .join('|');
-    return `${acc.id}|${acc.has_history ? 1 : 0}|${wins}`;
+    const sh = acc.shared_history
+      ? `${acc.shared_history.active_members || 0}:${acc.shared_history.historical_members || 0}:${acc.shared_history.scope || ''}`
+      : '';
+    return `${acc.id}|${acc.has_history ? 1 : 0}|${sh}|${wins}`;
   }
 
   function invalidateAccountOtherHistoryEntries(accId, keepKey) {
@@ -1819,6 +1822,41 @@
     `;
   }
 
+  function renderAGSharedHistoryBadge(acc) {
+    const sh = acc && acc.shared_history;
+    if (!sh) return '';
+    const a = Number(sh.active_members || 0);
+    const h = Number(sh.historical_members || 0);
+    if (!(h > 0 || a > 1)) return '';
+
+    let label = '';
+    if (a === 1 && h > 0) {
+      label = `已衔接 ${fmtInt(h)} 个历史号`;
+    } else if (a > 1 && h > 0) {
+      label = `${fmtInt(a)} 活跃 · 衔接 ${fmtInt(h)} 历史`;
+    } else if (a > 1 && h === 0) {
+      label = `${fmtInt(a)} 活跃共享`;
+    } else {
+      return '';
+    }
+
+    const isCycle = String(sh.scope || '').toLowerCase() === 'cycle';
+    const scopeLabel = isCycle ? '周期衔接' : '全链路衔接';
+    const scopeDesc = isCycle
+      ? '仅合并组内成员的周期燃烧曲线、本轮窗口消耗、满额预测、近 200m 状态与本轮 5h/7d 模型分布；累计与近 24h 指标仅计当前活跃账号。'
+      : '已合并组内成员的周期燃烧曲线、本轮窗口消耗、满额预测、近 200m 状态、累计统计、缓存命中与 4 档模型分布（支持按交接时间切片隔离）。';
+    const memberDesc = a > 1 && h > 0
+      ? `当前 ${fmtInt(a)} 个活跃账号共享额度，并衔接 ${fmtInt(h)} 个历史账号`
+      : a > 1
+        ? `当前 ${fmtInt(a)} 个活跃账号共享同一配额池`
+        : `当前 1 个活跃账号已衔接 ${fmtInt(h)} 个历史账号`;
+
+    const tipId = `ag-${acc.id}-shared-history`;
+    const tipTitle = `共享历史（${scopeLabel}）`;
+    const tipBody = `${memberDesc}。${scopeDesc}`;
+    return `<span ${tipElAttrs('badge badge-shared num', tipId, tipTitle, tipBody)}>${esc(label)}</span>`;
+  }
+
   function renderAGSingleBento(acc, ag) {
     const tierLower = String(acc.tier || 'free').toLowerCase();
     const tierCls = 'tier-' + tierLower;
@@ -1827,6 +1865,7 @@
     const tierBadge = tierLower === 'ultra'
       ? `<span class="badge badge-ultra-hero">ULTRA</span>`
       : `<span class="badge ${tierBadgeClass(acc.tier)}">${esc(acc.tier)}</span>`;
+    const sharedBadge = renderAGSharedHistoryBadge(acc);
 
     const metricsHtml = h.available ? `
       <div class="ag-hero-metrics">
@@ -1876,6 +1915,7 @@
                 <span class="ag-name">${esc(acc.code_name)}</span>
                 ${tierBadge}
                 <span class="badge ${statusBadgeClass(acc.status)}">${esc(acc.status_label)}</span>
+                ${sharedBadge}
               </div>
             </div>
           </div>
@@ -1903,6 +1943,7 @@
     const tierBadge = tierLower === 'ultra'
       ? `<span class="badge badge-ultra-hero">ULTRA</span>`
       : `<span class="badge ${tierBadgeClass(acc.tier)}">${esc(acc.tier)}</span>`;
+    const sharedBadge = renderAGSharedHistoryBadge(acc);
 
     const statsBlock = h.available ? `
       <div class="ag-stats-grid">
@@ -1967,6 +2008,7 @@
                 <span class="ag-name">${esc(acc.code_name)}</span>
                 ${tierBadge}
                 <span class="badge ${statusBadgeClass(acc.status)}">${esc(acc.status_label)}</span>
+                ${sharedBadge}
               </div>
             </div>
           </div>

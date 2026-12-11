@@ -22,13 +22,14 @@ import (
 )
 
 type CPAConfig struct {
-	AuthsDir        string
-	PriorityDir     string
-	LamplighterDir  string
-	ContainerAuthDir string
-	CPAMPBaseURL    string
-	AdminKeyEnv     string
-	AdminKeyFile    string
+	AuthsDir          string
+	PriorityDir       string
+	LamplighterDir    string
+	ContainerAuthDir  string
+	CPAMPBaseURL      string
+	AdminKeyEnv       string
+	AdminKeyFile      string
+	HistoryGroupsFile string
 }
 
 type CPACollector struct {
@@ -45,6 +46,19 @@ type CPACollector struct {
 	lastLampMtime  time.Time
 	lastLampSize   int64
 	lastLampExists bool
+
+	groupsWatchMu         sync.Mutex
+	lastGroupsWatchMtime  time.Time
+	lastGroupsWatchSize   int64
+	lastGroupsWatchExists bool
+
+	groupsLoadMu            sync.Mutex
+	groupsLoaded            bool
+	lastGroupsLoadMtime     time.Time
+	lastGroupsLoadSize      int64
+	lastGroupsLoadExists    bool
+	lastValidGroups         *parsedHistoryGroups
+	lastValidResolvedGroups *parsedHistoryGroups
 
 	histFileMu    sync.Mutex
 	histFileCache map[string]cachedLampFile
@@ -164,6 +178,11 @@ type internalCPAAccount struct {
 	tier                string
 	codeName            string
 	publicID            string
+	groupID             string
+	groupScope          string
+	sortKey             string
+	members             []internalCPAMember
+	sharedHistory       *AntigravitySharedHistoryMeta
 	windows             []internalCPAWindow
 	hasHistory          bool
 	hasRecentBuckets    bool
@@ -175,11 +194,40 @@ type internalCPAAccount struct {
 	history             AntigravityAccountHistory
 }
 
+func (a *internalCPAAccount) effectiveMembers() []internalCPAMember {
+	if len(a.members) > 0 {
+		return a.members
+	}
+	prov := a.provider
+	if prov == "" {
+		prov = "antigravity"
+	}
+	return []internalCPAMember{{
+		fileName:    a.fileName,
+		provider:    prov,
+		email:       a.email,
+		label:       a.label,
+		projectID:   a.projectID,
+		authIndex:   a.authIndex,
+		active:      !a.disabled,
+		configOrder: 0,
+	}}
+}
+
+func cloneSharedHistoryMeta(m *AntigravitySharedHistoryMeta) *AntigravitySharedHistoryMeta {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	return &cp
+}
+
 const (
 	cpampRecentBucketCount    = 20
 	cpampRecentWindowMinutes  = 200
 	lampMaxHistoryDays        = 37 // cover 36d + TZ margin
 	lampResetDriftSec         = 60
+	lampCrossMemberOverlapSec = 60
 	lampResetJumpPercent      = 5.0
 	lampDefaultStepSec        = 900 // 15 minutes
 	lampGlitchMaxPoints       = 6
@@ -217,6 +265,7 @@ type forecastBaseCacheKey struct {
 	WindowKey    string
 	WinStartMs   int64
 	ObservedAtMs int64
+	GroupsSig    string
 }
 
 type cachedForecastBase struct {
@@ -498,6 +547,12 @@ type cpampAccountStatItem struct {
 	AuthProviderSnapshot string                  `json:"auth_provider_snapshot"`
 	AuthIndices          []json.RawMessage       `json:"auth_indices"`
 	Sources              []string                `json:"sources"`
+	Calls                int64                   `json:"calls"`
+	Requests             int64                   `json:"requests"`
+	SuccessCalls         int64                   `json:"success_calls"`
+	FailureCalls         int64                   `json:"failure_calls"`
+	TotalTokens          int64                   `json:"total_tokens"`
+	Cost                 float64                 `json:"cost"`
 	InputTokens          int64                   `json:"input_tokens"`
 	CachedTokens         int64                   `json:"cached_tokens"`
 	CacheReadTokens      int64                   `json:"cache_read_tokens"`
@@ -588,8 +643,8 @@ func (c *CPACollector) Collect(ctx context.Context) AntigravityPool {
 		Accounts: []AntigravityAccount{},
 	}
 
-	// 1. Read local auth files (enabled only)
-	accounts, err := c.loadEnabledAuths()
+	// 1. Read all local antigravity auth files (including disabled: true for shared history groups)
+	allAuths, err := c.loadAllAuths()
 	if err != nil {
 		pool.Online = false
 		pool.Status = "offline"
@@ -629,67 +684,41 @@ func (c *CPACollector) Collect(ctx context.Context) AntigravityPool {
 		}
 	}
 
-	// Reconcile auth_index / disabled / label from CPAMP auth-files if available
-	filtered := make([]*internalCPAAccount, 0, len(accounts))
-	for _, acc := range accounts {
-		if cf, ok := cpampAuthByFile[acc.fileName]; ok {
+	// Reconcile auth_index / disabled / label from CPAMP auth-files across all local auths
+	for _, a := range allAuths {
+		if cf, ok := cpampAuthByFile[a.fileName]; ok {
 			if cf.Disabled {
-				continue
+				a.disabled = true
 			}
 			if idx := parseRawStringOrInt(cf.AuthIndex); idx != "" {
-				acc.authIndex = idx
+				a.authIndex = idx
 			}
 			if cf.Label != "" {
-				acc.label = cf.Label
+				a.label = cf.Label
 			}
-			if acc.email == "" {
+			if a.email == "" {
 				if cf.Email != "" {
-					acc.email = cf.Email
+					a.email = cf.Email
 				} else if cf.Account != "" {
-					acc.email = cf.Account
+					a.email = cf.Account
 				}
 			}
-			if acc.projectID == "" && cf.ProjectID != "" {
-				acc.projectID = cf.ProjectID
+			if a.projectID == "" && cf.ProjectID != "" {
+				a.projectID = cf.ProjectID
 			}
-			// Extract CPAMP native 20x10m recent request buckets directly from auth-files (zero extra request)
-			buckets, totOk, totFail, rate := normalizeCPAMPRecentBuckets(cf.RecentRequests)
-			acc.hasRecentBuckets = true
-			acc.recentBuckets = buckets
-			acc.recentWindowSuccess = totOk
-			acc.recentWindowFailure = totFail
-			acc.recentWindowRate = rate
 		}
-		if acc.label == "" {
-			acc.label = acc.email
+		if a.label == "" {
+			a.label = a.email
 		}
-		// Resolve plan tier from priority state or lamplighter plans
-		acc.tier = resolveCPATier(acc.authIndex, prioState, lampState)
-		filtered = append(filtered, acc)
 	}
 
-	// Stable sort: tier (Ultra -> Pro -> Free -> Unknown), then sha256(authIndex)
-	sort.Slice(filtered, func(i, j int) bool {
-		ri, rj := tierSortRank(filtered[i].tier), tierSortRank(filtered[j].tier)
-		if ri != rj {
-			return ri < rj
-		}
-		return stableHashHex(filtered[i].authIndex) < stableHashHex(filtered[j].authIndex)
-	})
-
-	// Assign stable anonymous code names
-	tierSeq := map[string]int{}
-	for idx, acc := range filtered {
-		tierSeq[acc.tier]++
-		n := tierSeq[acc.tier]
-		acc.codeName = fmt.Sprintf("AG-%s #%d", acc.tier, n)
-		acc.publicID = fmt.Sprintf("ag-%s-%d", strings.ToLower(acc.tier), n)
-		acc.rowKey = fmt.Sprintf("ag-row-%d", idx)
-	}
+	// 3b. Hot-load optional shared history groups and resolve logical accounts
+	groupsCfg := c.loadHistoryGroups()
+	filtered, groupsSig := c.resolveWithFallback(groupsCfg, allAuths, cpampAuthByFile, lampState, prioState, now.Unix())
 
 	// 4. Populate quota windows from lamplighter (+ strict priority fallback)
 	for _, acc := range filtered {
-		acc.windows = buildAccountWindows(acc.authIndex, acc.tier, lampState, prioState, nowMs)
+		acc.windows = buildLogicalAccountWindows(acc, lampState, prioState, nowMs)
 	}
 
 	// 4b. Pre-load cached 36-day lamplighter history and reconcile live windows against
@@ -712,10 +741,10 @@ func (c *CPACollector) Collect(ctx context.Context) AntigravityPool {
 			}
 		}
 		if pool.CPAMPStatus == "ok" {
-			if statusCode, wErr := c.enrichWindowUsage(ctx, adminKey, filtered, nowMs); wErr != nil {
+			if statusCode, wErr := c.enrichWindowUsageWithSig(ctx, adminKey, filtered, nowMs, groupsSig); wErr != nil {
 				log.Printf("[cpa] account-window-usage warning (status=%d)", statusCode)
 			}
-			poolModels = c.enrichCacheAnalytics(ctx, adminKey, filtered, now)
+			poolModels = c.enrichCacheAnalyticsWithSig(ctx, adminKey, filtered, now, groupsSig)
 		}
 	}
 
@@ -836,14 +865,15 @@ func (c *CPACollector) Collect(ctx context.Context) AntigravityPool {
 		}
 
 		pool.Accounts = append(pool.Accounts, AntigravityAccount{
-			ID:          acc.publicID,
-			CodeName:    acc.codeName,
-			Tier:        acc.tier,
-			Status:      accStatus,
-			StatusLabel: accLabel,
-			History:     acc.history,
-			Windows:     pubWindows,
-			HasHistory:  acc.hasHistory,
+			ID:            acc.publicID,
+			CodeName:      acc.codeName,
+			Tier:          acc.tier,
+			Status:        accStatus,
+			StatusLabel:   accLabel,
+			SharedHistory: cloneSharedHistoryMeta(acc.sharedHistory),
+			History:       acc.history,
+			Windows:       pubWindows,
+			HasHistory:    acc.hasHistory,
 		})
 	}
 
@@ -902,12 +932,12 @@ func (c *CPACollector) Collect(ctx context.Context) AntigravityPool {
 	return pool
 }
 
-func (c *CPACollector) loadEnabledAuths() ([]*internalCPAAccount, error) {
+func (c *CPACollector) loadAllAuths() ([]*rawLoadedAuth, error) {
 	entries, err := os.ReadDir(c.cfg.AuthsDir)
 	if err != nil {
 		return nil, err
 	}
-	var result []*internalCPAAccount
+	var result []*rawLoadedAuth
 	for _, ent := range entries {
 		if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
 			continue
@@ -918,10 +948,6 @@ func (c *CPACollector) loadEnabledAuths() ([]*internalCPAAccount, error) {
 		}
 		var af rawAuthFile
 		if jErr := json.Unmarshal(rawBytes, &af); jErr != nil {
-			continue
-		}
-		// Strictly exclude disabled accounts
-		if af.Disabled {
 			continue
 		}
 		prov := strings.ToLower(strings.TrimSpace(af.Type))
@@ -935,13 +961,13 @@ func (c *CPACollector) loadEnabledAuths() ([]*internalCPAAccount, error) {
 			continue
 		}
 		authIdx := computeCPAAuthIndex(prov, c.cfg.ContainerAuthDir, ent.Name())
-		result = append(result, &internalCPAAccount{
+		result = append(result, &rawLoadedAuth{
 			fileName:  ent.Name(),
 			provider:  prov,
 			email:     strings.TrimSpace(af.Email),
 			projectID: strings.TrimSpace(af.ProjectID),
 			authIndex: authIdx,
-			disabled:  false,
+			disabled:  af.Disabled,
 		})
 	}
 	return result, nil
@@ -1189,6 +1215,59 @@ func buildAccountWindows(authIndex, tier string, lamp *rawLamplighterState, prio
 	return out
 }
 
+func isBetterLiveWindow(cand internalCPAWindow, candOrder int, best internalCPAWindow, bestOrder int) bool {
+	if cand.stale != best.stale {
+		return !cand.stale
+	}
+	if cand.fromPriority != best.fromPriority {
+		return !cand.fromPriority
+	}
+	if cand.observedAtMs != best.observedAtMs {
+		return cand.observedAtMs > best.observedAtMs
+	}
+	return candOrder > bestOrder
+}
+
+func buildLogicalAccountWindows(acc *internalCPAAccount, lamp *rawLamplighterState, prio *rawPriorityState, nowMs int64) []internalCPAWindow {
+	members := acc.effectiveMembers()
+	var active []internalCPAMember
+	for _, m := range members {
+		if m.active {
+			active = append(active, m)
+		}
+	}
+	if len(active) == 0 {
+		return buildAccountWindows(acc.authIndex, acc.tier, lamp, prio, nowMs)
+	}
+	if len(active) == 1 {
+		return buildAccountWindows(active[0].authIndex, acc.tier, lamp, prio, nowMs)
+	}
+
+	type winCandidate struct {
+		win   internalCPAWindow
+		order int
+	}
+	bestByKey := make(map[string]winCandidate, 5)
+	for _, m := range active {
+		wins := buildAccountWindows(m.authIndex, acc.tier, lamp, prio, nowMs)
+		for _, w := range wins {
+			prev, exists := bestByKey[w.key]
+			if !exists || isBetterLiveWindow(w, m.configOrder, prev.win, prev.order) {
+				bestByKey[w.key] = winCandidate{win: w, order: m.configOrder}
+			}
+		}
+	}
+
+	windowOrder := []string{"claude_5h", "claude_weekly", "gemini_5h", "gemini_weekly", "argon_weekly"}
+	out := make([]internalCPAWindow, 0, len(bestByKey))
+	for _, wk := range windowOrder {
+		if c, ok := bestByKey[wk]; ok {
+			out = append(out, c.win)
+		}
+	}
+	return out
+}
+
 func sanitizeBucketTimeLabel(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -1366,31 +1445,156 @@ func lampWindowMetaByKeyMap() map[string]lampWinMetaDef {
 	return byKey
 }
 
+type historyMemberRef struct {
+	acc          *internalCPAAccount
+	member       internalCPAMember
+	priorityRank int
+}
+
+type taggedLampPoint struct {
+	pt           lampHistoryPoint
+	memberOrder  int
+	active       bool
+	priorityRank int
+}
+
+func mergeTaggedHistoryPoints(tagged []taggedLampPoint, durationSec int64) []lampHistoryPoint {
+	if len(tagged) == 0 {
+		return nil
+	}
+	if len(tagged) == 1 {
+		return []lampHistoryPoint{tagged[0].pt}
+	}
+
+	sort.SliceStable(tagged, func(i, j int) bool {
+		if tagged[i].pt.T != tagged[j].pt.T {
+			return tagged[i].pt.T < tagged[j].pt.T
+		}
+		return tagged[i].priorityRank < tagged[j].priorityRank
+	})
+
+	merged := make([]taggedLampPoint, 0, len(tagged))
+	for _, cur := range tagged {
+		if len(merged) == 0 {
+			merged = append(merged, cur)
+			continue
+		}
+		prev := merged[len(merged)-1]
+
+		if cur.memberOrder == prev.memberOrder {
+			if cur.pt.T == prev.pt.T {
+				merged[len(merged)-1] = cur
+			} else {
+				merged = append(merged, cur)
+			}
+			continue
+		}
+
+		// Cross-member neighbor arbitration within <= 60s
+		if cur.pt.T-prev.pt.T > lampCrossMemberOverlapSec {
+			merged = append(merged, cur)
+			continue
+		}
+
+		prevEff := effectiveResetSec(prev.pt.T, prev.pt.R, prev.pt.X, durationSec)
+		curEff := effectiveResetSec(cur.pt.T, cur.pt.R, cur.pt.X, durationSec)
+		sameCycle := (prevEff == 0 && curEff == 0) ||
+			(prevEff > 0 && curEff > 0 && absInt64(prevEff-curEff) <= lampResetDriftSec)
+
+		if cur.active != prev.active {
+			// Active member always beats historical member inside overlap window
+			if cur.active {
+				merged[len(merged)-1] = cur
+			}
+			continue
+		}
+
+		if sameCycle {
+			if cur.active && prev.active {
+				// Both active in same cycle: take smaller R conservatively to avoid false upward jump,
+				// or newer point when R is equal.
+				if cur.pt.R <= prev.pt.R {
+					merged[len(merged)-1] = cur
+				}
+			} else {
+				// Both historical in same cycle: higher priorityRank (later config order) wins
+				if cur.priorityRank >= prev.priorityRank {
+					merged[len(merged)-1] = cur
+				}
+			}
+			continue
+		}
+
+		// Different cycles with same active status inside <= 60s
+		if (prevEff > 0 && curEff > 0 && curEff < prevEff-lampResetDriftSec) ||
+			(prev.pt.X > 0 && cur.pt.X > 0 && cur.pt.X < prev.pt.X-lampResetDriftSec) {
+			// cur is lagging behind on an older cycle: drop cur
+			continue
+		}
+		if cur.pt.T == prev.pt.T {
+			// Identical timestamp must deduplicate
+			if curEff > prevEff+lampResetDriftSec || cur.priorityRank >= prev.priorityRank {
+				merged[len(merged)-1] = cur
+			}
+			continue
+		}
+		// Genuine forward cycle reset between two samples within 60s: preserve both pre-reset & post-reset
+		merged = append(merged, cur)
+	}
+
+	out := make([]lampHistoryPoint, len(merged))
+	for i, tp := range merged {
+		out[i] = tp.pt
+	}
+	return out
+}
+
 func (c *CPACollector) collectHistoryPointsByAccount(accounts []*internalCPAAccount, nowSec int64) map[string]map[string][]lampHistoryPoint {
 	collected := make(map[string]map[string][]lampHistoryPoint, len(accounts))
 	if len(accounts) == 0 || strings.TrimSpace(c.cfg.LamplighterDir) == "" {
 		return collected
 	}
 
-	accByIdx := make(map[string]*internalCPAAccount, len(accounts))
+	memberByIdx := make(map[string]historyMemberRef, len(accounts)*2)
 	for _, acc := range accounts {
-		accByIdx[acc.authIndex] = acc
+		for _, m := range acc.effectiveMembers() {
+			idx := strings.ToLower(strings.TrimSpace(m.authIndex))
+			if idx == "" {
+				continue
+			}
+			rank := m.configOrder
+			if m.active {
+				rank += 1_000_000
+			}
+			memberByIdx[idx] = historyMemberRef{
+				acc:          acc,
+				member:       m,
+				priorityRank: rank,
+			}
+		}
 	}
 
 	histDir := filepath.Join(c.cfg.LamplighterDir, "history")
 	samples, _ := c.loadLamplighterHistoryFiles(histDir)
 	cutoffSec := nowSec - int64(lampMaxHistoryDays)*86400
 
+	taggedByAcc := make(map[string]map[string][]taggedLampPoint, len(accounts))
 	for _, smp := range samples {
 		if smp.T < cutoffSec {
 			continue
 		}
-		acc, ok := accByIdx[smp.AuthIndex]
+		ref, ok := memberByIdx[strings.ToLower(strings.TrimSpace(smp.AuthIndex))]
 		if !ok {
 			continue
 		}
+		if ref.member.sinceSec > 0 && smp.T < ref.member.sinceSec {
+			continue
+		}
+		if ref.member.untilSec > 0 && smp.T > ref.member.untilSec {
+			continue
+		}
 		if smp.Window == "gemini-argon-wtu-weekly" {
-			if strings.EqualFold(acc.tier, "Ultra") || !strings.EqualFold(acc.tier, "Pro") {
+			if strings.EqualFold(ref.acc.tier, "Ultra") || !strings.EqualFold(ref.acc.tier, "Pro") {
 				continue
 			}
 		}
@@ -1398,32 +1602,27 @@ func (c *CPACollector) collectHistoryPointsByAccount(accounts []*internalCPAAcco
 		if !ok {
 			continue
 		}
-		if collected[acc.publicID] == nil {
-			collected[acc.publicID] = map[string][]lampHistoryPoint{}
+		if taggedByAcc[ref.acc.publicID] == nil {
+			taggedByAcc[ref.acc.publicID] = map[string][]taggedLampPoint{}
 		}
-		collected[acc.publicID][meta.key] = append(collected[acc.publicID][meta.key], lampHistoryPoint{
-			T: smp.T,
-			R: smp.R,
-			X: smp.X,
+		taggedByAcc[ref.acc.publicID][meta.key] = append(taggedByAcc[ref.acc.publicID][meta.key], taggedLampPoint{
+			pt: lampHistoryPoint{
+				T: smp.T,
+				R: smp.R,
+				X: smp.X,
+			},
+			memberOrder:  ref.member.configOrder,
+			active:       ref.member.active,
+			priorityRank: ref.priorityRank,
 		})
 	}
 
-	// Sort and deduplicate each window sequence by timestamp once so both live-window
-	// reconciliation and history store refresh operate on canonical time-ordered series.
-	for _, winMap := range collected {
+	byKey := lampWindowMetaByKeyMap()
+	for pubID, winMap := range taggedByAcc {
+		collected[pubID] = make(map[string][]lampHistoryPoint, len(winMap))
 		for wk, pts := range winMap {
-			if len(pts) > 1 {
-				sort.Slice(pts, func(i, j int) bool { return pts[i].T < pts[j].T })
-				dedup := make([]lampHistoryPoint, 0, len(pts))
-				for _, p := range pts {
-					if len(dedup) > 0 && dedup[len(dedup)-1].T == p.T {
-						dedup[len(dedup)-1] = p
-					} else {
-						dedup = append(dedup, p)
-					}
-				}
-				winMap[wk] = dedup
-			}
+			durSec := byKey[wk].durationSeconds
+			collected[pubID][wk] = mergeTaggedHistoryPoints(pts, durSec)
 		}
 	}
 	return collected
@@ -2251,58 +2450,251 @@ func (c *CPACollector) fetchCPAMPAuthFiles(ctx context.Context, adminKey string)
 	return resp.Files, code, nil
 }
 
+func extractAccountStatTotals(item cpampAccountStatItem) (reqs, succ, fail, tokens int64, cost float64, lastSeenMs int64) {
+	reqs = item.Calls
+	if reqs <= 0 && item.Requests > 0 {
+		reqs = item.Requests
+	}
+	succ = item.SuccessCalls
+	fail = item.FailureCalls
+	tokens = item.TotalTokens
+	cost = item.Cost
+	lastSeenMs = item.LastSeenMs
+	if reqs <= 0 && (succ > 0 || fail > 0) {
+		reqs = succ + fail
+	}
+	if len(item.Models) > 0 {
+		var mReqs, mSucc, mFail, mTok int64
+		var mCost float64
+		for _, m := range item.Models {
+			nm := extractNormalizedModelMetrics(m, nil)
+			mReqs += nm.requests
+			mSucc += nm.succCalls
+			mFail += nm.failCalls
+			mTok += nm.totalTok
+			mCost += nm.cost
+		}
+		if reqs == 0 && tokens == 0 && cost == 0 {
+			reqs = mReqs
+			succ = mSucc
+			fail = mFail
+			tokens = mTok
+			cost = mCost
+		} else {
+			if succ == 0 && fail == 0 && (mSucc > 0 || mFail > 0) {
+				succ = mSucc
+				fail = mFail
+			}
+			if tokens == 0 && mTok > 0 {
+				tokens = mTok
+			}
+			if cost == 0 && mCost > 0 {
+				cost = mCost
+			}
+		}
+	}
+	if succ < 0 {
+		succ = 0
+	}
+	if fail < 0 {
+		fail = 0
+	}
+	if reqs < 0 {
+		reqs = 0
+	}
+	if tokens < 0 {
+		tokens = 0
+	}
+	if math.IsNaN(cost) || math.IsInf(cost, 0) || cost < 0 {
+		cost = 0
+	}
+	return reqs, succ, fail, tokens, cost, lastSeenMs
+}
+
 func (c *CPACollector) enrichHistory(ctx context.Context, adminKey string, accounts []*internalCPAAccount) (int, error) {
+	nowMs := c.now().UnixMilli()
+	if nowMs < 2 {
+		nowMs = 2
+	}
+
 	req := cpampHistoryReq{
 		Accounts: make([]cpampAccountTarget, 0, len(accounts)),
 		CatchUp:  false,
 	}
-	byRow := make(map[string]*internalCPAAccount, len(accounts))
+	byTargetRow := make(map[string]*internalCPAAccount, len(accounts))
+
+	type slicePlan struct {
+		rangeKey       analyticsRangeKey
+		targets        []analyticsMatchMember
+		idxSet         map[string]struct{}
+		missingAuthIdx bool
+	}
+	slicePlans := map[analyticsRangeKey]*slicePlan{}
+	resolvedEmpty := map[*internalCPAAccount]bool{}
+
 	for _, acc := range accounts {
-		byRow[acc.rowKey] = acc
-		req.Accounts = append(req.Accounts, cpampAccountTarget{
-			RowKey:                acc.rowKey,
-			AccountSnapshot:       acc.email,
-			AuthLabelSnapshot:     acc.label,
-			AuthFileSnapshot:      acc.fileName,
-			AuthProviderSnapshot:  acc.provider,
-			AuthProjectIDSnapshot: acc.projectID,
-			AuthIndex:             acc.authIndex,
-			Source:                acc.fileName,
-		})
+		members := acc.effectiveMembers()
+		isSingleUngrouped := acc.groupID == "" && len(members) == 1
+		for mi, m := range members {
+			if acc.groupScope == historyGroupScopeCycle && !m.active {
+				continue
+			}
+			if !m.hasTimeSlice() {
+				rowKey := acc.rowKey
+				if !isSingleUngrouped {
+					rowKey = fmt.Sprintf("%s|m%d", acc.rowKey, mi)
+				}
+				byTargetRow[rowKey] = acc
+				req.Accounts = append(req.Accounts, cpampAccountTarget{
+					RowKey:                rowKey,
+					AccountSnapshot:       m.email,
+					AuthLabelSnapshot:     m.label,
+					AuthFileSnapshot:      m.fileName,
+					AuthProviderSnapshot:  m.provider,
+					AuthProjectIDSnapshot: m.projectID,
+					AuthIndex:             m.authIndex,
+					Source:                m.fileName,
+				})
+				continue
+			}
+
+			// Anti-pollution rule: any member with since/until MUST use monitoring/analytics
+			// strictly sliced to [sinceMs, untilMs], never whole-account account-history.
+			lo, hi, ok := intersectMemberRangeMs(1, nowMs, m)
+			if !ok {
+				resolvedEmpty[acc] = true
+				continue
+			}
+			rk := normalizeAnalyticsRange(lo, hi)
+			p := slicePlans[rk]
+			if p == nil {
+				p = &slicePlan{rangeKey: rk, idxSet: map[string]struct{}{}}
+				slicePlans[rk] = p
+			}
+			p.targets = append(p.targets, analyticsMatchMember{
+				accountKey: accountCacheKey(acc),
+				acc:        acc,
+				member:     m,
+			})
+			if idx := strings.TrimSpace(m.authIndex); idx != "" {
+				p.idxSet[idx] = struct{}{}
+			} else {
+				p.missingAuthIdx = true
+			}
+		}
 	}
 
-	var resp cpampHistoryResp
-	code, err := c.doCPAMPJSON(ctx, http.MethodPost, "/v0/management/monitoring/account-history", adminKey, req, &resp)
-	if err != nil {
-		return code, err
+	var histResp cpampHistoryResp
+	lastCode := http.StatusOK
+	if len(req.Accounts) > 0 {
+		code, err := c.doCPAMPJSON(ctx, http.MethodPost, "/v0/management/monitoring/account-history", adminKey, req, &histResp)
+		lastCode = code
+		if err != nil {
+			return code, err
+		}
 	}
 
-	for _, item := range resp.Items {
-		acc, ok := byRow[item.RowKey]
+	type sliceOutcome struct {
+		resp *cpampAnalyticsResp
+		code int
+		err  error
+	}
+	sliceOutcomes := make(map[analyticsRangeKey]sliceOutcome, len(slicePlans))
+	if len(slicePlans) > 0 {
+		var outMu sync.Mutex
+		sem := make(chan struct{}, 6)
+		var wg sync.WaitGroup
+		for _, plan := range slicePlans {
+			var idxs []string
+			if !plan.missingAuthIdx && len(plan.idxSet) > 0 {
+				idxs = make([]string, 0, len(plan.idxSet))
+				for idx := range plan.idxSet {
+					idxs = append(idxs, idx)
+				}
+				sort.Strings(idxs)
+			}
+			rk := plan.rangeKey
+			wg.Add(1)
+			go func(k analyticsRangeKey, authIdxs []string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				resp, code, err := c.fetchCPAMPAnalytics(ctx, adminKey, k.fromMs, k.toMs, authIdxs)
+				outMu.Lock()
+				sliceOutcomes[k] = sliceOutcome{resp: resp, code: code, err: err}
+				outMu.Unlock()
+			}(rk, idxs)
+		}
+		wg.Wait()
+
+		for _, o := range sliceOutcomes {
+			if o.err != nil {
+				return o.code, o.err
+			}
+			lastCode = o.code
+		}
+	}
+
+	type accHistAgg struct {
+		available         bool
+		itemCount         int
+		singleSuccessRate *float64
+		totalRequests     int64
+		successCalls      int64
+		failureCalls      int64
+		totalTokens       int64
+		totalCost         float64
+		latestReqAtMs     int64
+		bars              []AntigravityRecentBar
+	}
+	aggByAcc := make(map[*internalCPAAccount]*accHistAgg, len(accounts))
+	ensureAgg := func(acc *internalCPAAccount) *accHistAgg {
+		a := aggByAcc[acc]
+		if a == nil {
+			a = &accHistAgg{}
+			aggByAcc[acc] = a
+		}
+		return a
+	}
+
+	for acc := range resolvedEmpty {
+		ensureAgg(acc).available = true
+	}
+
+	for _, item := range histResp.Items {
+		acc, ok := byTargetRow[item.RowKey]
 		if !ok {
 			continue
 		}
-		h := AntigravityAccountHistory{
-			Available:     true,
-			TotalRequests: item.TotalRequests,
-			SuccessCalls:  item.SuccessCalls,
-			FailureCalls:  item.FailureCalls,
-			TotalTokens:   item.TotalTokens,
-			TotalCost:     round2(item.TotalCost),
+		agg := ensureAgg(acc)
+		agg.available = true
+		agg.itemCount++
+		agg.totalRequests += item.TotalRequests
+		succ := item.SuccessCalls
+		fail := item.FailureCalls
+		if succ == 0 && fail == 0 && item.SuccessRate != nil && item.TotalRequests > 0 {
+			sr := *item.SuccessRate
+			if sr >= 0 && sr <= 1.0 {
+				sr = sr * 100.0
+			}
+			succ = int64(math.Round(clampPercent(sr) / 100.0 * float64(item.TotalRequests)))
+			fail = item.TotalRequests - succ
+			if fail < 0 {
+				fail = 0
+			}
 		}
+		agg.successCalls += succ
+		agg.failureCalls += fail
+		agg.totalTokens += item.TotalTokens
+		agg.totalCost += item.TotalCost
 		if item.SuccessRate != nil {
 			sr := *item.SuccessRate
 			if sr >= 0 && sr <= 1.0 && (item.TotalRequests > 0 || sr > 0) {
-				// CPAMP returns success_rate as 0..1 fraction
 				sr = sr * 100.0
 			}
-			h.SuccessRate = floatPtr(round2(clampPercent(sr)))
-		} else if item.TotalRequests > 0 {
-			h.SuccessRate = floatPtr(round2(float64(item.SuccessCalls) / float64(item.TotalRequests) * 100.0))
+			agg.singleSuccessRate = floatPtr(round2(clampPercent(sr)))
 		}
 
-		// Parse recent_requests into sanitized green/red bars (oldest -> newest, up to 24 bars)
-		bars := make([]AntigravityRecentBar, 0, len(item.RecentRequests))
 		for _, rr := range item.RecentRequests {
 			okReq := isRecentRequestOK(rr)
 			ts := rr.TimestampMs
@@ -2313,13 +2705,80 @@ func (c *CPACollector) enrichHistory(ctx context.Context, adminKey string, accou
 					ts = rr.Timestamp
 				}
 			}
-			bars = append(bars, AntigravityRecentBar{
+			agg.bars = append(agg.bars, AntigravityRecentBar{
 				OK:          okReq,
 				TimestampMs: ts,
 				StatusCode:  rr.StatusCode,
 			})
+			if ts > agg.latestReqAtMs {
+				agg.latestReqAtMs = ts
+			}
 		}
-		// Sort oldest -> newest if timestamps exist
+		if item.LatestRequest != nil {
+			ts := item.LatestRequest.TimestampMs
+			if ts == 0 && item.LatestRequest.Timestamp > 0 {
+				if item.LatestRequest.Timestamp < 1e12 {
+					ts = item.LatestRequest.Timestamp * 1000
+				} else {
+					ts = item.LatestRequest.Timestamp
+				}
+			}
+			if ts > agg.latestReqAtMs {
+				agg.latestReqAtMs = ts
+			}
+		}
+	}
+
+	for rk, plan := range slicePlans {
+		for _, tgt := range plan.targets {
+			ensureAgg(tgt.acc).available = true
+		}
+		out := sliceOutcomes[rk]
+		if out.resp == nil {
+			continue
+		}
+		matcher := buildAnalyticsMemberMatcher(plan.targets)
+		for _, item := range out.resp.AccountStats {
+			matched := matcher(item)
+			if matched == nil || matched.acc == nil {
+				continue
+			}
+			reqs, succ, fail, toks, cost, seenMs := extractAccountStatTotals(item)
+			agg := ensureAgg(matched.acc)
+			agg.available = true
+			agg.itemCount++
+			agg.totalRequests += reqs
+			agg.successCalls += succ
+			agg.failureCalls += fail
+			agg.totalTokens += toks
+			agg.totalCost += cost
+			if seenMs > agg.latestReqAtMs {
+				agg.latestReqAtMs = seenMs
+			}
+		}
+	}
+
+	for _, acc := range accounts {
+		agg := aggByAcc[acc]
+		if agg == nil || !agg.available {
+			continue
+		}
+		h := AntigravityAccountHistory{
+			Available:         true,
+			TotalRequests:     agg.totalRequests,
+			SuccessCalls:      agg.successCalls,
+			FailureCalls:      agg.failureCalls,
+			TotalTokens:       agg.totalTokens,
+			TotalCost:         round2(agg.totalCost),
+			LatestRequestAtMs: agg.latestReqAtMs,
+		}
+		if agg.itemCount == 1 && agg.singleSuccessRate != nil {
+			h.SuccessRate = agg.singleSuccessRate
+		} else if agg.totalRequests > 0 {
+			h.SuccessRate = floatPtr(round2(clampPercent(float64(agg.successCalls) / float64(agg.totalRequests) * 100.0)))
+		}
+
+		bars := agg.bars
 		if len(bars) > 1 && bars[0].TimestampMs > 0 && bars[len(bars)-1].TimestampMs > 0 {
 			sort.SliceStable(bars, func(i, j int) bool {
 				return bars[i].TimestampMs < bars[j].TimestampMs
@@ -2336,17 +2795,6 @@ func (c *CPACollector) enrichHistory(ctx context.Context, adminKey string, accou
 				failCnt++
 			}
 		}
-		if item.LatestRequest != nil {
-			ts := item.LatestRequest.TimestampMs
-			if ts == 0 && item.LatestRequest.Timestamp > 0 {
-				if item.LatestRequest.Timestamp < 1e12 {
-					ts = item.LatestRequest.Timestamp * 1000
-				} else {
-					ts = item.LatestRequest.Timestamp
-				}
-			}
-			h.LatestRequestAtMs = ts
-		}
 		if len(bars) > 0 && h.LatestRequestAtMs == 0 {
 			h.LatestRequestAtMs = bars[len(bars)-1].TimestampMs
 		}
@@ -2360,7 +2808,7 @@ func (c *CPACollector) enrichHistory(ctx context.Context, adminKey string, accou
 		}
 		acc.history = h
 	}
-	return code, nil
+	return lastCode, nil
 }
 
 func isRecentRequestOK(rr cpampRecentRequest) bool {
@@ -2427,6 +2875,10 @@ func (c *CPACollector) setCachedForecastBase(key forecastBaseCacheKey, item cpam
 }
 
 func (c *CPACollector) enrichWindowUsage(ctx context.Context, adminKey string, accounts []*internalCPAAccount, nowMs int64) (int, error) {
+	return c.enrichWindowUsageWithSig(ctx, adminKey, accounts, nowMs, "")
+}
+
+func (c *CPACollector) enrichWindowUsageWithSig(ctx context.Context, adminKey string, accounts []*internalCPAAccount, nowMs int64, groupsSig string) (int, error) {
 	var mainTargets []cpampWindowTarget
 	var forecastBaseTargets []cpampWindowTarget
 
@@ -2434,15 +2886,17 @@ func (c *CPACollector) enrichWindowUsage(ctx context.Context, adminKey string, a
 		cacheKey forecastBaseCacheKey
 		usedPct  float64
 	}
-	fbMetaByReqKey := map[string]fbTargetMeta{}
+	mainReqToGroup := map[string]string{} // reqKey -> "rowKey|winKey|kind"
+	fbReqToGroup := map[string]string{}   // reqKey -> "rowKey|winKey|forecast_base"
+	fbMetaByGroup := map[string]fbTargetMeta{}
 	cachedFBResults := map[string]cpampWindowUsageItem{}
 	winBounds := map[string][2]int64{} // "rowKey|winKey" -> [winStartMs, curToMs]
 
 	for _, acc := range accounts {
-		accountKey := acc.authIndex
-		if accountKey == "" {
-			accountKey = acc.publicID
-		}
+		accountKey := accountCacheKey(acc)
+		members := acc.effectiveMembers()
+		isGrouped := acc.groupID != "" || len(members) > 1
+
 		for i := range acc.windows {
 			w := &acc.windows[i]
 			if w.modelScopeKey == "" || w.resetAtMs <= 0 || w.durationSeconds <= 0 {
@@ -2465,101 +2919,129 @@ func (c *CPACollector) enrichWindowUsage(ctx context.Context, adminKey string, a
 			}
 			winBounds[fmt.Sprintf("%s|%s", acc.rowKey, w.key)] = [2]int64{winStartMs, curToMs}
 
+			appendMemberTargets := func(dst *[]cpampWindowTarget, reqMap map[string]string, kind, period string, fromMs, toMs int64) int {
+				groupKey := fmt.Sprintf("%s|%s|%s", acc.rowKey, w.key, kind)
+				added := 0
+				for mi, m := range members {
+					if isGrouped && (strings.TrimSpace(m.authIndex) == "" || strings.TrimSpace(m.fileName) == "") {
+						continue
+					}
+					lo, hi, ok := intersectMemberRangeMs(fromMs, toMs, m)
+					if !ok {
+						continue
+					}
+					reqKey := groupKey
+					if isGrouped {
+						reqKey = fmt.Sprintf("%s|m%d|%s|%s", acc.rowKey, mi, w.key, kind)
+					}
+					*dst = append(*dst, cpampWindowTarget{
+						RequestKey:            reqKey,
+						RowKey:                acc.rowKey,
+						WindowKey:             w.key,
+						ProviderWindowID:      w.providerWindowID,
+						Period:                period,
+						FromMs:                lo,
+						ToMs:                  hi,
+						ModelScope:            scope,
+						AccountSnapshot:       m.email,
+						AuthLabelSnapshot:     m.label,
+						AuthFileSnapshot:      m.fileName,
+						AuthProviderSnapshot:  m.provider,
+						AuthProjectIDSnapshot: m.projectID,
+						AuthIndex:             m.authIndex,
+						Source:                m.fileName,
+					})
+					reqMap[reqKey] = groupKey
+					added++
+				}
+				return added
+			}
+
 			if winStartMs < curToMs {
-				mainTargets = append(mainTargets, cpampWindowTarget{
-					RequestKey:            fmt.Sprintf("%s|%s|current", acc.rowKey, w.key),
-					RowKey:                acc.rowKey,
-					WindowKey:             w.key,
-					ProviderWindowID:      w.providerWindowID,
-					Period:                "current",
-					FromMs:                winStartMs,
-					ToMs:                  curToMs,
-					ModelScope:            scope,
-					AccountSnapshot:       acc.email,
-					AuthLabelSnapshot:     acc.label,
-					AuthFileSnapshot:      acc.fileName,
-					AuthProviderSnapshot:  acc.provider,
-					AuthProjectIDSnapshot: acc.projectID,
-					AuthIndex:             acc.authIndex,
-					Source:                acc.fileName,
-				})
+				appendMemberTargets(&mainTargets, mainReqToGroup, "current", "current", winStartMs, curToMs)
+
 				// Separate forecast_base window [winStartMs, observedAtMs] so post-sample requests do not inflate forecast.
-				// Since [winStartMs, observedAtMs] is immutable between 15m lamplighter samples, serve from memory cache when available.
+				// Since [winStartMs, observedAtMs] is immutable between 15m lamplighter samples (for a given groupsSig),
+				// serve from memory cache when available.
 				if w.observedAtMs > winStartMs && w.observedAtMs < curToMs {
-					fbReqKey := fmt.Sprintf("%s|%s|forecast_base", acc.rowKey, w.key)
+					fbGroupKey := fmt.Sprintf("%s|%s|forecast_base", acc.rowKey, w.key)
 					cacheKey := forecastBaseCacheKey{
 						AccountKey:   accountKey,
 						WindowKey:    w.key,
 						WinStartMs:   winStartMs,
 						ObservedAtMs: w.observedAtMs,
+						GroupsSig:    groupsSig,
 					}
 					if cachedItem, ok := c.getCachedForecastBase(cacheKey); ok {
-						cachedItem.RequestKey = fbReqKey
-						cachedFBResults[fbReqKey] = cachedItem
+						cachedItem.RequestKey = fbGroupKey
+						cachedFBResults[fbGroupKey] = cachedItem
 					} else {
-						fbMetaByReqKey[fbReqKey] = fbTargetMeta{
-							cacheKey: cacheKey,
-							usedPct:  100.0 - w.remainingPercent,
+						if added := appendMemberTargets(&forecastBaseTargets, fbReqToGroup, "forecast_base", "current", winStartMs, w.observedAtMs); added > 0 {
+							fbMetaByGroup[fbGroupKey] = fbTargetMeta{
+								cacheKey: cacheKey,
+								usedPct:  100.0 - w.remainingPercent,
+							}
 						}
-						forecastBaseTargets = append(forecastBaseTargets, cpampWindowTarget{
-							RequestKey:            fbReqKey,
-							RowKey:                acc.rowKey,
-							WindowKey:             w.key,
-							ProviderWindowID:      w.providerWindowID,
-							Period:                "current",
-							FromMs:                winStartMs,
-							ToMs:                  w.observedAtMs,
-							ModelScope:            scope,
-							AccountSnapshot:       acc.email,
-							AuthLabelSnapshot:     acc.label,
-							AuthFileSnapshot:      acc.fileName,
-							AuthProviderSnapshot:  acc.provider,
-							AuthProjectIDSnapshot: acc.projectID,
-							AuthIndex:             acc.authIndex,
-							Source:                acc.fileName,
-						})
 					}
 				}
 			}
 
 			prevStartMs := winStartMs - durMs
 			if prevStartMs > 0 {
-				mainTargets = append(mainTargets, cpampWindowTarget{
-					RequestKey:            fmt.Sprintf("%s|%s|previous", acc.rowKey, w.key),
-					RowKey:                acc.rowKey,
-					WindowKey:             w.key,
-					ProviderWindowID:      w.providerWindowID,
-					Period:                "previous",
-					FromMs:                prevStartMs,
-					ToMs:                  winStartMs,
-					ModelScope:            scope,
-					AccountSnapshot:       acc.email,
-					AuthLabelSnapshot:     acc.label,
-					AuthFileSnapshot:      acc.fileName,
-					AuthProviderSnapshot:  acc.provider,
-					AuthProjectIDSnapshot: acc.projectID,
-					AuthIndex:             acc.authIndex,
-					Source:                acc.fileName,
-				})
+				appendMemberTargets(&mainTargets, mainReqToGroup, "previous", "previous", prevStartMs, winStartMs)
 			}
 		}
 	}
 
-	if len(mainTargets) == 0 {
+	if len(mainTargets) == 0 && len(forecastBaseTargets) == 0 {
 		return http.StatusOK, nil
 	}
 
-	var mainResp cpampWindowUsageResp
-	code, err := c.doCPAMPJSON(ctx, http.MethodPost, "/v0/management/monitoring/account-window-usage", adminKey, cpampWindowUsageReq{Windows: mainTargets}, &mainResp)
-	if err != nil {
-		return code, err
+	results := make(map[string]cpampWindowUsageItem, len(mainTargets)+len(cachedFBResults)+len(forecastBaseTargets))
+	accumulateWindowItems := func(items []cpampWindowUsageItem, reqToGroup map[string]string, dst map[string]cpampWindowUsageItem) {
+		for _, it := range items {
+			if it.RequestKey == "" {
+				continue
+			}
+			gk, ok := reqToGroup[it.RequestKey]
+			if !ok {
+				continue
+			}
+			validScope := it.Matched && (it.ScopeMatchStatus == "" || it.ScopeMatchStatus == "complete")
+			if !validScope {
+				continue
+			}
+			agg, exists := dst[gk]
+			if !exists {
+				agg = cpampWindowUsageItem{
+					RequestKey:       gk,
+					RowKey:           it.RowKey,
+					WindowKey:        it.WindowKey,
+					ProviderWindowID: it.ProviderWindowID,
+					Period:           it.Period,
+					Matched:          true,
+					ScopeMatchStatus: "complete",
+				}
+			}
+			agg.TotalRequests += it.TotalRequests
+			agg.TotalTokens += it.TotalTokens
+			agg.TotalCost += it.TotalCost
+			if it.LastSeenMs > agg.LastSeenMs {
+				agg.LastSeenMs = it.LastSeenMs
+			}
+			dst[gk] = agg
+		}
 	}
 
-	results := make(map[string]cpampWindowUsageItem, len(mainResp.Items)+len(cachedFBResults)+len(forecastBaseTargets))
-	for _, it := range mainResp.Items {
-		if it.RequestKey != "" {
-			results[it.RequestKey] = it
+	code := http.StatusOK
+	if len(mainTargets) > 0 {
+		var mainResp cpampWindowUsageResp
+		var err error
+		code, err = c.doCPAMPJSON(ctx, http.MethodPost, "/v0/management/monitoring/account-window-usage", adminKey, cpampWindowUsageReq{Windows: mainTargets}, &mainResp)
+		if err != nil {
+			return code, err
 		}
+		accumulateWindowItems(mainResp.Items, mainReqToGroup, results)
 	}
 	for k, it := range cachedFBResults {
 		results[k] = it
@@ -2569,17 +3051,15 @@ func (c *CPACollector) enrichWindowUsage(ctx context.Context, adminKey string, a
 		var fbResp cpampWindowUsageResp
 		if _, fbErr := c.doCPAMPJSON(ctx, http.MethodPost, "/v0/management/monitoring/account-window-usage", adminKey, cpampWindowUsageReq{Windows: forecastBaseTargets}, &fbResp); fbErr == nil {
 			now := c.now()
-			for _, it := range fbResp.Items {
-				if it.RequestKey == "" {
-					continue
-				}
-				results[it.RequestKey] = it
-				if meta, ok := fbMetaByReqKey[it.RequestKey]; ok {
-					validScope := it.Matched && (it.ScopeMatchStatus == "" || it.ScopeMatchStatus == "complete")
-					hasUsage := it.TotalRequests > 0 || it.TotalTokens > 0 || it.TotalCost > 0
+			fbAgg := make(map[string]cpampWindowUsageItem, len(fbMetaByGroup))
+			accumulateWindowItems(fbResp.Items, fbReqToGroup, fbAgg)
+			for gk, agg := range fbAgg {
+				results[gk] = agg
+				if meta, ok := fbMetaByGroup[gk]; ok {
+					hasUsage := agg.TotalRequests > 0 || agg.TotalTokens > 0 || agg.TotalCost > 0
 					// Avoid freezing an all-zero base when meaningful quota was already consumed (CPAMP catch-up guard).
-					if validScope && (hasUsage || meta.usedPct <= 0.1) {
-						c.setCachedForecastBase(meta.cacheKey, it, now)
+					if agg.Matched && (hasUsage || meta.usedPct <= 0.1) {
+						c.setCachedForecastBase(meta.cacheKey, agg, now)
 					}
 				}
 			}
@@ -2779,19 +3259,26 @@ func cloneFloatPtr(p *float64) *float64 {
 }
 
 func accountCacheKey(acc *internalCPAAccount) string {
+	if acc.groupID != "" {
+		return "group:" + acc.groupID
+	}
 	if idx := strings.TrimSpace(acc.authIndex); idx != "" {
 		return idx
 	}
 	return acc.publicID
 }
 
-func buildAccountsSignature(accounts []*internalCPAAccount) string {
+func buildAccountsSignature(accounts []*internalCPAAccount, groupsSig string) string {
 	keys := make([]string, 0, len(accounts))
 	for _, acc := range accounts {
 		keys = append(keys, acc.publicID+":"+accountCacheKey(acc))
 	}
 	sort.Strings(keys)
-	return strings.Join(keys, ",")
+	sig := strings.Join(keys, ",")
+	if groupsSig != "" {
+		sig += "|g:" + groupsSig
+	}
+	return sig
 }
 
 func normalizeCPAMPSourceKey(raw string) string {
@@ -2957,84 +3444,97 @@ type accountCacheAgg struct {
 	models       map[string]*modelUsageAgg
 }
 
-func buildAnalyticsAccountMatcher(accounts []*internalCPAAccount) func(cpampAccountStatItem) *internalCPAAccount {
-	byAuthIdx := make(map[string]*internalCPAAccount, len(accounts))
-	bySource := make(map[string]*internalCPAAccount, len(accounts)*2)
+type analyticsMatchMember struct {
+	memberKey  string
+	accountKey string
+	acc        *internalCPAAccount
+	member     internalCPAMember
+}
+
+func buildAnalyticsMemberMatcher(members []analyticsMatchMember) func(cpampAccountStatItem) *analyticsMatchMember {
+	byAuthIdx := make(map[string]*analyticsMatchMember, len(members))
+	bySource := make(map[string]*analyticsMatchMember, len(members)*2)
 	sourceCollision := map[string]bool{}
-	bySnap := make(map[string]*internalCPAAccount, len(accounts)*2)
+	bySnap := make(map[string]*analyticsMatchMember, len(members)*2)
 	snapCollision := map[string]bool{}
 
-	addUnique := func(m map[string]*internalCPAAccount, col map[string]bool, key string, acc *internalCPAAccount) {
+	addUnique := func(m map[string]*analyticsMatchMember, col map[string]bool, key string, entry *analyticsMatchMember) {
 		if key == "" {
 			return
 		}
 		if col[key] {
 			return
 		}
-		if prev, exists := m[key]; exists && prev != acc {
+		if prev, exists := m[key]; exists && prev.memberKey != entry.memberKey {
 			delete(m, key)
 			col[key] = true
 			return
 		}
-		m[key] = acc
+		m[key] = entry
 	}
 
-	for _, acc := range accounts {
-		if idx := strings.TrimSpace(acc.authIndex); idx != "" {
-			byAuthIdx[idx] = acc
+	copied := make([]analyticsMatchMember, len(members))
+	copy(copied, members)
+	for i := range copied {
+		entry := &copied[i]
+		if entry.memberKey == "" {
+			entry.memberKey = fmt.Sprintf("%s|m%d|%s", entry.accountKey, entry.member.configOrder, strings.ToLower(strings.TrimSpace(entry.member.authIndex)))
 		}
-		if src := normalizeCPAMPSourceKey(acc.fileName); src != "" {
-			addUnique(bySource, sourceCollision, src, acc)
+		if idx := strings.ToLower(strings.TrimSpace(entry.member.authIndex)); idx != "" {
+			byAuthIdx[idx] = entry
+		}
+		if src := normalizeCPAMPSourceKey(entry.member.fileName); src != "" {
+			addUnique(bySource, sourceCollision, src, entry)
 			if stem := strings.TrimSuffix(src, ".json"); stem != src && stem != "" {
-				addUnique(bySource, sourceCollision, stem, acc)
+				addUnique(bySource, sourceCollision, stem, entry)
 			}
 		}
-		if email := strings.ToLower(strings.TrimSpace(acc.email)); email != "" {
-			addUnique(bySnap, snapCollision, email, acc)
+		if email := strings.ToLower(strings.TrimSpace(entry.member.email)); email != "" {
+			addUnique(bySnap, snapCollision, email, entry)
 		}
-		if label := strings.ToLower(strings.TrimSpace(acc.label)); label != "" {
-			addUnique(bySnap, snapCollision, label, acc)
+		if label := strings.ToLower(strings.TrimSpace(entry.member.label)); label != "" {
+			addUnique(bySnap, snapCollision, label, entry)
 		}
 	}
 
-	return func(item cpampAccountStatItem) *internalCPAAccount {
+	return func(item cpampAccountStatItem) *analyticsMatchMember {
 		if prov := strings.ToLower(strings.TrimSpace(item.AuthProviderSnapshot)); prov != "" && prov != "antigravity" {
 			return nil
 		}
 		hasExplicitID := false
 		for _, rawIdx := range item.AuthIndices {
-			if idx := parseRawStringOrInt(rawIdx); idx != "" {
+			if idx := strings.ToLower(parseRawStringOrInt(rawIdx)); idx != "" {
 				hasExplicitID = true
-				if acc, ok := byAuthIdx[idx]; ok {
-					return acc
+				if entry, ok := byAuthIdx[idx]; ok {
+					return entry
 				}
 			}
 		}
 		for _, rawSrc := range item.Sources {
 			if src := normalizeCPAMPSourceKey(rawSrc); src != "" {
 				hasExplicitID = true
-				if acc, ok := bySource[src]; ok {
-					return acc
+				if entry, ok := bySource[src]; ok {
+					return entry
 				}
 				if stem := strings.TrimSuffix(src, ".json"); stem != src && stem != "" {
-					if acc, ok := bySource[stem]; ok {
-						return acc
+					if entry, ok := bySource[stem]; ok {
+						return entry
 					}
 				}
 			}
 		}
-		// Never fall back to email/label when explicit credential identifiers were present and did not match an active account.
+		// Never fall back to email/label when explicit credential identifiers were present and did not match a target member.
 		if hasExplicitID {
 			return nil
 		}
 		if snap := strings.ToLower(strings.TrimSpace(item.AccountSnapshot)); snap != "" {
-			if acc, ok := bySnap[snap]; ok {
-				return acc
+			if entry, ok := bySnap[snap]; ok {
+				return entry
 			}
 		}
 		if lbl := strings.ToLower(strings.TrimSpace(item.AuthLabelSnapshot)); lbl != "" {
-			if acc, ok := bySnap[lbl]; ok {
-				return acc
+			if entry, ok := bySnap[lbl]; ok {
+				return entry
 			}
 		}
 		return nil
@@ -3300,14 +3800,28 @@ func normalizeAnalyticsRange(fromMs, toMs int64) analyticsRangeKey {
 	return analyticsRangeKey{fromMs: fromMs, toMs: toMs}
 }
 
+type memberRangeTarget struct {
+	match    analyticsMatchMember
+	rangeKey analyticsRangeKey
+}
+
 type activeWindowCycleTarget struct {
-	accountKey string
-	authIndex  string
-	windowKey  string
-	kind       string // "5h" | "7d"
-	group      string // "gemini" | "claude" | "argon"
-	accHasArg  bool
-	rangeKey   analyticsRangeKey
+	match     analyticsMatchMember
+	windowKey string
+	kind      string // "5h" | "7d"
+	group     string // "gemini" | "claude" | "argon"
+	accHasArg bool
+	rangeKey  analyticsRangeKey
+}
+
+func makeAnalyticsMatchMember(acc *internalCPAAccount, m internalCPAMember) analyticsMatchMember {
+	accKey := accountCacheKey(acc)
+	return analyticsMatchMember{
+		memberKey:  fmt.Sprintf("%s|m%d|%s", accKey, m.configOrder, strings.ToLower(strings.TrimSpace(m.authIndex))),
+		accountKey: accKey,
+		acc:        acc,
+		member:     m,
+	}
 }
 
 func collectActiveWindowCycleTargets(accounts []*internalCPAAccount, nowMs int64) ([]activeWindowCycleTarget, string) {
@@ -3323,7 +3837,7 @@ func collectActiveWindowCycleTargets(accounts []*internalCPAAccount, nowMs int64
 			}
 		}
 		accKey := accountCacheKey(acc)
-		authIdx := strings.TrimSpace(acc.authIndex)
+		members := acc.effectiveMembers()
 		for _, w := range acc.windows {
 			kind := windowPeriodKind(w)
 			if kind == "" {
@@ -3333,86 +3847,114 @@ func collectActiveWindowCycleTargets(accounts []*internalCPAAccount, nowMs int64
 			if !active {
 				continue
 			}
-			rk := normalizeAnalyticsRange(fromMs, toMs)
-			targets = append(targets, activeWindowCycleTarget{
-				accountKey: accKey,
-				authIndex:  authIdx,
-				windowKey:  w.key,
-				kind:       kind,
-				group:      w.group,
-				accHasArg:  accHasArgon,
-				rangeKey:   rk,
-			})
+			baseRK := normalizeAnalyticsRange(fromMs, toMs)
 			// Signature keys ONLY on cycle start (fromMs), never wall-clock toMs,
 			// so idle 15s polls hit cache and keep semantic ETag / 304 byte-stable.
-			sigParts = append(sigParts, fmt.Sprintf("%s|%s|%d", accKey, w.key, rk.fromMs))
+			sigParts = append(sigParts, fmt.Sprintf("%s|%s|%d", accKey, w.key, baseRK.fromMs))
+
+			// Both scope "all" and "cycle" merge all group members for active 5h/7d cycles,
+			// strictly clipped by each member's [sinceMs, untilMs].
+			for _, m := range members {
+				lo, hi, ok := intersectMemberRangeMs(baseRK.fromMs, baseRK.toMs, m)
+				if !ok {
+					continue
+				}
+				targets = append(targets, activeWindowCycleTarget{
+					match:     makeAnalyticsMatchMember(acc, m),
+					windowKey: w.key,
+					kind:      kind,
+					group:     w.group,
+					accHasArg: accHasArgon,
+					rangeKey:  normalizeAnalyticsRange(lo, hi),
+				})
+			}
 		}
 	}
 	sort.Strings(sigParts)
 	return targets, strings.Join(sigParts, ",")
 }
 
-func aggregateAccountCacheStats(items []cpampAccountStatItem, accounts []*internalCPAAccount, prices map[string]modelPriceEntry) (map[string]accountCacheAgg, map[string]*modelUsageAgg, int64) {
-	matcher := buildAnalyticsAccountMatcher(accounts)
-	out := make(map[string]accountCacheAgg, len(accounts))
+func aggregateMemberRangeCacheStats(
+	targets []memberRangeTarget,
+	queryResults map[analyticsRangeKey]*cpampAnalyticsResp,
+	prices map[string]modelPriceEntry,
+) (map[string]accountCacheAgg, map[string]*modelUsageAgg, int64) {
+	out := make(map[string]accountCacheAgg)
 	poolModels := map[string]*modelUsageAgg{}
-	var maxSeen int64
+	if len(targets) == 0 {
+		return out, poolModels, 0
+	}
 
-	for _, item := range items {
-		acc := matcher(item)
-		if acc == nil {
+	targetsByRange := make(map[analyticsRangeKey][]analyticsMatchMember)
+	for _, t := range targets {
+		targetsByRange[t.rangeKey] = append(targetsByRange[t.rangeKey], t.match)
+	}
+
+	var maxSeen int64
+	for rk, rkMembers := range targetsByRange {
+		resp := queryResults[rk]
+		if resp == nil {
 			continue
 		}
-		key := accountCacheKey(acc)
-		cur := out[key]
-		if cur.models == nil {
-			cur.models = map[string]*modelUsageAgg{}
-		}
-
-		itemIn := item.InputTokens
-		if itemIn < 0 {
-			itemIn = 0
-		}
-		var itemCached int64
-		if item.CacheReadTokens > 0 {
-			itemCached += item.CacheReadTokens
-		}
-		if item.CachedTokens > 0 {
-			itemCached += item.CachedTokens
-		}
-
-		var modelsIn, modelsCached int64
-		var itemSaved float64
-		for _, m := range item.Models {
-			nm := extractNormalizedModelMetrics(m, prices)
-			modelsIn += nm.inputTok
-			modelsCached += nm.effCached
-			itemSaved += nm.savedCost
-
-			if nm.normModel == "" {
+		// Match strictly against ONLY the members assigned to this exact [fromMs, toMs] range
+		// so a wider range response can never pull in a time-sliced member's pre-since history.
+		matcher := buildAnalyticsMemberMatcher(rkMembers)
+		for _, item := range resp.AccountStats {
+			matched := matcher(item)
+			if matched == nil {
 				continue
 			}
-			accumulateModelUsage(cur.models, nm.normModel, nm.requests, nm.succCalls, nm.failCalls, nm.totalTok, nm.inputTok, nm.effCached, nm.cost, nm.savedCost)
-			accumulateModelUsage(poolModels, nm.normModel, nm.requests, nm.succCalls, nm.failCalls, nm.totalTok, nm.inputTok, nm.effCached, nm.cost, nm.savedCost)
-		}
+			key := matched.accountKey
+			cur := out[key]
+			if cur.models == nil {
+				cur.models = map[string]*modelUsageAgg{}
+			}
 
-		if itemIn == 0 && modelsIn > 0 {
-			itemIn = modelsIn
-		}
-		if itemCached == 0 && modelsCached > 0 {
-			itemCached = modelsCached
-		}
+			itemIn := item.InputTokens
+			if itemIn < 0 {
+				itemIn = 0
+			}
+			var itemCached int64
+			if item.CacheReadTokens > 0 {
+				itemCached += item.CacheReadTokens
+			}
+			if item.CachedTokens > 0 {
+				itemCached += item.CachedTokens
+			}
 
-		cur.inputTokens += itemIn
-		cur.cachedTokens += itemCached
-		cur.savedCost += itemSaved
-		if item.LastSeenMs > cur.lastSeenMs {
-			cur.lastSeenMs = item.LastSeenMs
+			var modelsIn, modelsCached int64
+			var itemSaved float64
+			for _, m := range item.Models {
+				nm := extractNormalizedModelMetrics(m, prices)
+				modelsIn += nm.inputTok
+				modelsCached += nm.effCached
+				itemSaved += nm.savedCost
+
+				if nm.normModel == "" {
+					continue
+				}
+				accumulateModelUsage(cur.models, nm.normModel, nm.requests, nm.succCalls, nm.failCalls, nm.totalTok, nm.inputTok, nm.effCached, nm.cost, nm.savedCost)
+				accumulateModelUsage(poolModels, nm.normModel, nm.requests, nm.succCalls, nm.failCalls, nm.totalTok, nm.inputTok, nm.effCached, nm.cost, nm.savedCost)
+			}
+
+			if itemIn == 0 && modelsIn > 0 {
+				itemIn = modelsIn
+			}
+			if itemCached == 0 && modelsCached > 0 {
+				itemCached = modelsCached
+			}
+
+			cur.inputTokens += itemIn
+			cur.cachedTokens += itemCached
+			cur.savedCost += itemSaved
+			if item.LastSeenMs > cur.lastSeenMs {
+				cur.lastSeenMs = item.LastSeenMs
+			}
+			if item.LastSeenMs > maxSeen {
+				maxSeen = item.LastSeenMs
+			}
+			out[key] = cur
 		}
-		if item.LastSeenMs > maxSeen {
-			maxSeen = item.LastSeenMs
-		}
-		out[key] = cur
 	}
 	return out, poolModels, maxSeen
 }
@@ -3420,16 +3962,14 @@ func aggregateAccountCacheStats(items []cpampAccountStatItem, accounts []*intern
 func aggregateWindowCycleModels(
 	targets []activeWindowCycleTarget,
 	queryResults map[analyticsRangeKey]*cpampAnalyticsResp,
-	accounts []*internalCPAAccount,
 	prices map[string]modelPriceEntry,
 ) (map[string]map[string]*modelUsageAgg, map[string]*modelUsageAgg, int64) {
-	accModels := make(map[string]map[string]*modelUsageAgg, len(accounts))
+	accModels := make(map[string]map[string]*modelUsageAgg)
 	poolModels := map[string]*modelUsageAgg{}
 	if len(targets) == 0 {
 		return accModels, poolModels, 0
 	}
 
-	matcher := buildAnalyticsAccountMatcher(accounts)
 	var maxSeen int64
 
 	// Group targets by rangeKey so each response's account_stats is scanned once.
@@ -3443,24 +3983,29 @@ func aggregateWindowCycleModels(
 		if resp == nil {
 			continue
 		}
-		byAccKey := make(map[string][]activeWindowCycleTarget, len(rkTargets))
+		byMemberKey := make(map[string][]activeWindowCycleTarget, len(rkTargets))
+		uniqueMembers := make([]analyticsMatchMember, 0, len(rkTargets))
 		for _, t := range rkTargets {
-			byAccKey[t.accountKey] = append(byAccKey[t.accountKey], t)
+			if _, exists := byMemberKey[t.match.memberKey]; !exists {
+				uniqueMembers = append(uniqueMembers, t.match)
+			}
+			byMemberKey[t.match.memberKey] = append(byMemberKey[t.match.memberKey], t)
 		}
+		matcher := buildAnalyticsMemberMatcher(uniqueMembers)
 
 		for _, item := range resp.AccountStats {
-			acc := matcher(item)
-			if acc == nil {
+			matched := matcher(item)
+			if matched == nil {
 				continue
 			}
-			key := accountCacheKey(acc)
-			accTgts := byAccKey[key]
-			if len(accTgts) == 0 {
+			memTgts := byMemberKey[matched.memberKey]
+			if len(memTgts) == 0 {
 				continue
 			}
 			if item.LastSeenMs > maxSeen {
 				maxSeen = item.LastSeenMs
 			}
+			key := matched.accountKey
 			dstAcc := accModels[key]
 			if dstAcc == nil {
 				dstAcc = map[string]*modelUsageAgg{}
@@ -3473,7 +4018,7 @@ func aggregateWindowCycleModels(
 					continue
 				}
 				matchedBucket := false
-				for _, t := range accTgts {
+				for _, t := range memTgts {
 					if matchesAntigravityWindowGroup(nm.normModel, t.group, t.accHasArg) {
 						matchedBucket = true
 						break
@@ -3541,6 +4086,10 @@ func applyCachedAccountCacheStats(accounts []*internalCPAAccount, byKey map[stri
 }
 
 func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string, accounts []*internalCPAAccount, now time.Time) poolModelUsageResult {
+	return c.enrichCacheAnalyticsWithSig(ctx, adminKey, accounts, now, "")
+}
+
+func (c *CPACollector) enrichCacheAnalyticsWithSig(ctx context.Context, adminKey string, accounts []*internalCPAAccount, now time.Time, groupsSig string) poolModelUsageResult {
 	if len(accounts) == 0 || adminKey == "" {
 		return poolModelUsageResult{}
 	}
@@ -3550,12 +4099,10 @@ func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string
 		nowMs = 2
 	}
 
-	accountsSig := buildAccountsSignature(accounts)
+	accountsSig := buildAccountsSignature(accounts, groupsSig)
 	cycleTargets, windowCyclesSig := collectActiveWindowCycleTargets(accounts, nowMs)
 
 	var currentMaxLatestReqMs, currentTotalReq int64
-	authIdxSet := make(map[string]struct{}, len(accounts))
-	anyMissingAuthIdx := false
 	for _, acc := range accounts {
 		if acc.history.LatestRequestAtMs > currentMaxLatestReqMs {
 			currentMaxLatestReqMs = acc.history.LatestRequestAtMs
@@ -3564,11 +4111,6 @@ func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string
 			currentMaxLatestReqMs = acc.maxWindowLastSeenMs
 		}
 		currentTotalReq += acc.history.TotalRequests
-		if idx := strings.TrimSpace(acc.authIndex); idx != "" {
-			authIdxSet[idx] = struct{}{}
-		} else {
-			anyMissingAuthIdx = true
-		}
 	}
 
 	c.analyticsCacheMu.Lock()
@@ -3604,12 +4146,6 @@ func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string
 		}
 	}
 
-	allAuthIndices := make([]string, 0, len(authIdxSet))
-	for idx := range authIdxSet {
-		allAuthIndices = append(allAuthIndices, idx)
-	}
-	sort.Strings(allAuthIndices)
-
 	alignedNowMs := (nowMs / analyticsWindowAlignMs) * analyticsWindowAlignMs
 	var allToMs, win24hFromMs, win24hToMs int64
 	if cached != nil && cached.accountsSig == accountsSig && !hasNewTraffic && !cyclesChanged && alignedNowMs > 1 {
@@ -3630,28 +4166,58 @@ func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string
 		win24hToMs = win24hFromMs + 1
 	}
 
-	allKey := normalizeAnalyticsRange(1, allToMs)
-	h24Key := normalizeAnalyticsRange(win24hFromMs, win24hToMs)
-
-	// Deduplicate all CPAMP monitoring/analytics requests by normalized [from_ms, to_ms]
-	// so windows sharing the same cycle start (or overlapping with 24h/all) issue only one query.
-	type queryPlan struct {
-		key             analyticsRangeKey
-		useAllAccounts  bool
-		idxSet          map[string]struct{}
-		missingAuthIdx  bool
+	// Build member-level clipped targets for all-time & 24h respecting group scope ("all" vs "cycle")
+	// and each member's [sinceMs, untilMs] anti-pollution slice.
+	var allTargets, h24Targets []memberRangeTarget
+	for _, acc := range accounts {
+		for _, m := range acc.effectiveMembers() {
+			if acc.groupScope == historyGroupScopeCycle && !m.active {
+				continue
+			}
+			mm := makeAnalyticsMatchMember(acc, m)
+			if lo, hi, ok := intersectMemberRangeMs(1, allToMs, m); ok {
+				allTargets = append(allTargets, memberRangeTarget{
+					match:    mm,
+					rangeKey: normalizeAnalyticsRange(lo, hi),
+				})
+			}
+			if lo, hi, ok := intersectMemberRangeMs(win24hFromMs, win24hToMs, m); ok {
+				h24Targets = append(h24Targets, memberRangeTarget{
+					match:    mm,
+					rangeKey: normalizeAnalyticsRange(lo, hi),
+				})
+			}
+		}
 	}
-	plans := make(map[analyticsRangeKey]*queryPlan, 2+len(cycleTargets))
-	addAllAccountsPlan := func(rk analyticsRangeKey) {
+
+	// Deduplicate all CPAMP monitoring/analytics requests by normalized [from_ms, to_ms],
+	// collecting the exact auth_indices required for each range so narrower member slices
+	// always execute in their own isolated range while identical ranges share one query.
+	type queryPlan struct {
+		key            analyticsRangeKey
+		idxSet         map[string]struct{}
+		missingAuthIdx bool
+	}
+	plans := make(map[analyticsRangeKey]*queryPlan, 4+len(cycleTargets))
+	addPlan := func(rk analyticsRangeKey, authIdx string) {
 		p := plans[rk]
 		if p == nil {
-			p = &queryPlan{key: rk}
+			p = &queryPlan{key: rk, idxSet: map[string]struct{}{}}
 			plans[rk] = p
 		}
-		p.useAllAccounts = true
+		if idx := strings.TrimSpace(authIdx); idx != "" {
+			p.idxSet[idx] = struct{}{}
+		} else {
+			p.missingAuthIdx = true
+		}
 	}
-	addAllAccountsPlan(allKey)
-	addAllAccountsPlan(h24Key)
+
+	for _, t := range allTargets {
+		addPlan(t.rangeKey, t.match.member.authIndex)
+	}
+	for _, t := range h24Targets {
+		addPlan(t.rangeKey, t.match.member.authIndex)
+	}
 
 	var targets5h, targets7d []activeWindowCycleTarget
 	for _, t := range cycleTargets {
@@ -3660,21 +4226,7 @@ func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string
 		} else if t.kind == "7d" {
 			targets7d = append(targets7d, t)
 		}
-		p := plans[t.rangeKey]
-		if p == nil {
-			p = &queryPlan{key: t.rangeKey, idxSet: map[string]struct{}{}}
-			plans[t.rangeKey] = p
-		}
-		if !p.useAllAccounts {
-			if t.authIndex != "" {
-				if p.idxSet == nil {
-					p.idxSet = map[string]struct{}{}
-				}
-				p.idxSet[t.authIndex] = struct{}{}
-			} else {
-				p.missingAuthIdx = true
-			}
-		}
+		addPlan(t.rangeKey, t.match.member.authIndex)
 	}
 
 	type queryOutcome struct {
@@ -3698,11 +4250,7 @@ func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string
 
 	for _, plan := range plans {
 		var reqAuthIndices []string
-		if plan.useAllAccounts {
-			if !anyMissingAuthIdx {
-				reqAuthIndices = allAuthIndices
-			}
-		} else if !plan.missingAuthIdx && len(plan.idxSet) > 0 {
+		if !plan.missingAuthIdx && len(plan.idxSet) > 0 {
 			reqAuthIndices = make([]string, 0, len(plan.idxSet))
 			for idx := range plan.idxSet {
 				reqAuthIndices = append(reqAuthIndices, idx)
@@ -3724,9 +4272,15 @@ func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string
 	}
 	wg.Wait()
 
-	allOut := outcomes[allKey]
-	h24Out := outcomes[h24Key]
-
+	checkMemberTargetsOK := func(tgts []memberRangeTarget) (bool, int) {
+		for _, t := range tgts {
+			o := outcomes[t.rangeKey]
+			if o.err != nil || o.resp == nil {
+				return false, o.code
+			}
+		}
+		return true, http.StatusOK
+	}
 	checkCycleKindOK := func(tgts []activeWindowCycleTarget) (bool, int) {
 		for _, t := range tgts {
 			o := outcomes[t.rangeKey]
@@ -3736,12 +4290,18 @@ func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string
 		}
 		return true, http.StatusOK
 	}
+
+	okAll, codeAll := checkMemberTargetsOK(allTargets)
+	ok24h, code24h := checkMemberTargetsOK(h24Targets)
 	ok5h, code5h := checkCycleKindOK(targets5h)
 	ok7d, code7d := checkCycleKindOK(targets7d)
 
-	anyCycleFetched := (len(targets5h) > 0 && ok5h) || (len(targets7d) > 0 && ok7d)
-	if allOut.err != nil && h24Out.err != nil && !anyCycleFetched {
-		log.Printf("[cpa] monitoring/analytics warning (all=%d, 24h=%d)", allOut.code, h24Out.code)
+	anyFetched := (len(allTargets) > 0 && okAll) ||
+		(len(h24Targets) > 0 && ok24h) ||
+		(len(targets5h) > 0 && ok5h) ||
+		(len(targets7d) > 0 && ok7d)
+	if !anyFetched && (len(allTargets) > 0 || len(h24Targets) > 0 || len(targets5h) > 0 || len(targets7d) > 0) {
+		log.Printf("[cpa] monitoring/analytics warning (all=%d, 24h=%d)", codeAll, code24h)
 		if cached != nil && cached.accountsSig == accountsSig {
 			applyCachedAccountCacheStats(accounts, cached.byAccountKey)
 			return poolModelUsageResult{
@@ -3786,9 +4346,16 @@ func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string
 		}
 	}
 
+	respByRange := make(map[analyticsRangeKey]*cpampAnalyticsResp, len(outcomes))
+	for rk, o := range outcomes {
+		if o.err == nil && o.resp != nil {
+			respByRange[rk] = o.resp
+		}
+	}
+
 	maxSeen := currentMaxLatestReqMs
-	if allOut.err == nil && allOut.resp != nil {
-		allAggs, allPoolModels, allMaxSeen := aggregateAccountCacheStats(allOut.resp.AccountStats, accounts, prices)
+	if okAll {
+		allAggs, allPoolModels, allMaxSeen := aggregateMemberRangeCacheStats(allTargets, respByRange, prices)
 		if allMaxSeen > maxSeen {
 			maxSeen = allMaxSeen
 		}
@@ -3804,12 +4371,12 @@ func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string
 			st.ModelUsage = finalizeModelUsageList(allAggs[k].models)
 			nextByKey[k] = st
 		}
-	} else if allOut.err != nil {
-		log.Printf("[cpa] monitoring/analytics all-time warning (status=%d)", allOut.code)
+	} else {
+		log.Printf("[cpa] monitoring/analytics all-time warning (status=%d)", codeAll)
 	}
 
-	if h24Out.err == nil && h24Out.resp != nil {
-		w24Aggs, w24PoolModels, w24MaxSeen := aggregateAccountCacheStats(h24Out.resp.AccountStats, accounts, prices)
+	if ok24h {
+		w24Aggs, w24PoolModels, w24MaxSeen := aggregateMemberRangeCacheStats(h24Targets, respByRange, prices)
 		if w24MaxSeen > maxSeen {
 			maxSeen = w24MaxSeen
 		}
@@ -3825,19 +4392,12 @@ func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string
 			st.ModelUsage24h = finalizeModelUsageList(w24Aggs[k].models)
 			nextByKey[k] = st
 		}
-	} else if h24Out.err != nil {
-		log.Printf("[cpa] monitoring/analytics 24h warning (status=%d)", h24Out.code)
-	}
-
-	respByRange := make(map[analyticsRangeKey]*cpampAnalyticsResp, len(outcomes))
-	for rk, o := range outcomes {
-		if o.err == nil && o.resp != nil {
-			respByRange[rk] = o.resp
-		}
+	} else {
+		log.Printf("[cpa] monitoring/analytics 24h warning (status=%d)", code24h)
 	}
 
 	if ok5h {
-		acc5h, pool5h, seen5h := aggregateWindowCycleModels(targets5h, respByRange, accounts, prices)
+		acc5h, pool5h, seen5h := aggregateWindowCycleModels(targets5h, respByRange, prices)
 		if seen5h > maxSeen {
 			maxSeen = seen5h
 		}
@@ -3853,7 +4413,7 @@ func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string
 	}
 
 	if ok7d {
-		acc7d, pool7d, seen7d := aggregateWindowCycleModels(targets7d, respByRange, accounts, prices)
+		acc7d, pool7d, seen7d := aggregateWindowCycleModels(targets7d, respByRange, prices)
 		if seen7d > maxSeen {
 			maxSeen = seen7d
 		}
@@ -3870,7 +4430,7 @@ func (c *CPACollector) enrichCacheAnalytics(ctx context.Context, adminKey string
 
 	applyCachedAccountCacheStats(accounts, nextByKey)
 
-	allQueriesOK := allOut.err == nil && h24Out.err == nil && ok5h && ok7d
+	allQueriesOK := okAll && ok24h && ok5h && ok7d
 	if allQueriesOK {
 		c.analyticsCacheMu.Lock()
 		c.analyticsCache = &cachedCPAMPAnalytics{

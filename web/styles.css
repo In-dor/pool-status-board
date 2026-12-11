@@ -736,6 +736,19 @@ button, select, input, a {
 .badge-empty { background: var(--q-empty-bg); color: var(--q-low); }
 .badge-blue { background: var(--blue-bg); color: var(--blue-text); }
 .badge-slate { background: var(--slate-bg); color: var(--slate-text); }
+.badge-shared {
+  background: var(--accent-soft);
+  color: var(--blue-text);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  font-size: 11px;
+  font-weight: 650;
+  max-width: 100%;
+}
+[data-theme="dark"] .badge-shared {
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.30);
+}
 
 /* Unified 5-Level Progress Bar */
 .bar-track {
@@ -2633,6 +2646,7 @@ a.has-tip {
 .win-est-chip.is-tip-open,
 .win-dormant-pill.is-tip-open,
 .ais-m-row.is-tip-open,
+.badge-shared.is-tip-open,
 .sync-meta.is-tip-open {
   border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
 }
